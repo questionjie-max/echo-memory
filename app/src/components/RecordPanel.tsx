@@ -3,7 +3,7 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { DiskSpaceStatus, InboxStatus, Project, RecordBrief, RecordStatus } from "../shared/types";
+import type { DiskSpaceStatus, InboxStatus, Project, RecordBrief } from "../shared/types";
 import {
   createExportTicket,
   deleteRecords,
@@ -19,6 +19,7 @@ import {
   updateRecordTitle,
 } from "../lib/tauri";
 import { formatBytes, formatMinutesSeconds as formatDuration, isProcessingStatus as isProcessing } from "../lib/format";
+import { recordStatusLabel, recordStatusTone } from "../lib/record-status";
 import { getInboxStatus } from "../lib/tauri";
 import DocumentImportDialog from "./DocumentImportDialog";
 import ChatImportDialog from "./ChatImportDialog";
@@ -111,15 +112,6 @@ interface RecordMenuState {
   x: number;
   y: number;
 }
-
-const STATUS_LABEL: Record<RecordStatus, string> = {
-  queued: "等待转写",
-  preparing: "准备中",
-  transcribing: "转写中",
-  analyzing: "分析中",
-  completed: "已处理",
-  failed: "转写失败",
-};
 
 export default function RecordPanel({ projectId, unfiledOnly, onImported, selectedId, onSelect, onPlay, refreshKey }: Props) {
   const [records, setRecords] = useState<RecordBrief[]>([]);
@@ -976,17 +968,21 @@ function isUnarchived(record: RecordBrief) {
 }
 
 function statusLabel(record: RecordBrief) {
-  if (isProcessing(record.status) || record.status === "failed") return STATUS_LABEL[record.status];
-  // 块4 导入确认门：未确认的导入内容对 AI 助手（MCP）不可见，用户需要一眼看到这个状态。
+  if (
+    record.sourceType === "chat" &&
+    !isProcessing(record.status) &&
+    record.status !== "failed" &&
+    record.latestTranscriptionStatus !== "failed" &&
+    !isImportGatePending(record)
+  ) {
+    return "对话档案";
+  }
+  const label = recordStatusLabel(record);
+  if (label !== "待分析" && label !== "已完成") return label;
+  // 块4 导入确认门：未确认的导入内容对 AI 助手（MCP）不可见。
   if (isImportGatePending(record)) return "待确认入记忆";
   if (record.sourceType === "chat") return "对话档案";
-  if (!record.hasAnalysis && record.lastAnalysisError) return "分析失败";
-  if (record.analysisStatus === "stale") return "分析需要更新";
-  if (record.analysisStatus === "incomplete") return "分析不完整";
-  if (record.analysisStatus === "completed" && record.analysisHasQualityWarning) return "已完成 · 有质量提醒";
-  if (!record.hasAnalysis) return "待分析";
-  if (!record.projectId) return "待归档";
-  return "已完成";
+  return label;
 }
 
 /** 块4：只有 document/chat 走导入确认门；音频记录无确认语义。 */
@@ -998,13 +994,11 @@ function isImportGatePending(record: RecordBrief) {
 }
 
 function statusTone(record: RecordBrief) {
-  if (record.status === "failed") return "error";
-  if (isProcessing(record.status)) return "progress";
+  const tone = recordStatusTone(record);
+  if (tone !== "done") return tone;
   if (isImportGatePending(record)) return "attention";
   // 对话档案是类目词而非待办状态：不用错误/待办色，与「已完成」同色。
   if (record.sourceType === "chat") return "done";
-  if (!record.hasAnalysis && record.lastAnalysisError) return "error";
-  if (record.analysisStatus === "completed" && record.analysisHasQualityWarning) return "attention";
   if (isPending(record)) return "attention";
   return "done";
 }

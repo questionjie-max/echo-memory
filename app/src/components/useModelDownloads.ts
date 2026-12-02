@@ -7,7 +7,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { cancelModelDownload, downloadWhisperModel, pullOllamaModel } from "../lib/tauri";
+import { cancelModelDownload, downloadSenseVoiceModel, downloadWhisperModel, pullOllamaModel } from "../lib/tauri";
 import type { ModelDownloadProgress } from "../shared/types";
 
 export type DownloadPhase = "running" | "done" | "failed" | "cancelled";
@@ -21,7 +21,7 @@ export interface DownloadState {
   error: string | null;
 }
 
-export type DownloadKind = "whisper" | "ollama";
+export type DownloadKind = "whisper" | "ollama" | "sensevoice";
 
 /** Ollama 回传的英文状态直接展示在中文界面上不合适，认识的翻成人话，不认识的按有无字节数兜底。 */
 function describe(status: string, completed: number | null, total: number | null): string {
@@ -66,6 +66,7 @@ export function useModelDownloads(onSettled?: (state: DownloadState) => void) {
     };
     const stop = [
       listen<ModelDownloadProgress>("whisper-model-download-progress", (event) => record(toState(event.payload))),
+      listen<ModelDownloadProgress>("asr-model-download-progress", (event) => record(toState(event.payload))),
       listen<ModelDownloadProgress>("model-download-progress", (event) => record(toState(event.payload))),
     ];
     return () => {
@@ -80,6 +81,7 @@ export function useModelDownloads(onSettled?: (state: DownloadState) => void) {
     }));
     try {
       if (kind === "whisper") await downloadWhisperModel(model);
+      else if (kind === "sensevoice") await downloadSenseVoiceModel(model);
       else await pullOllamaModel(model);
     } catch (reason) {
       // invoke 本身失败（命令不存在、参数被拒）也是终态：必须走 onSettled，

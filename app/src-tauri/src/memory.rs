@@ -47,7 +47,7 @@ struct MemorySourceSegment {
 
 /// 非全局可达的 IP：内网/链路本地/未指定/组播/文档段等。
 /// 环回单独放行（本机 Ollama 类服务的合法测试目标）。
-fn is_non_global_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_non_global_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
             ip.is_private()

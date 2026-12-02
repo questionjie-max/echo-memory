@@ -21,6 +21,10 @@ pub enum AppError {
     Analysis(String),
     #[error("外部 AI 错误: {0}")]
     ExternalAi(String),
+    #[error("处理已取消: {0}")]
+    Cancelled(String),
+    #[error("未检测到人声")]
+    NoSpeech,
 }
 
 /// 后端统一结果别名。

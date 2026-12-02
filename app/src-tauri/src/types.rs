@@ -40,6 +40,17 @@ pub struct RecordBrief {
     /// 块4 导入确认门：document/chat 记录的用户确认时间；NULL=未确认（对 MCP 不可见）。
     /// 录音类记录没有确认语义，SQL 侧按 source_type 区分（录音恒可读原文层）。
     pub import_confirmed_at: Option<String>,
+    /// 最近一次转写任务状态；与 records.processing_status 的分析阶段分开。
+    pub latest_transcription_status: Option<String>,
+    /// 最近一次转写任务错误；重新转写失败时不会被旧逐字稿掩盖。
+    pub last_transcription_error: Option<String>,
+    /// 最近一次分析任务状态，用于区分“分析失败”和“转写失败”。
+    pub latest_analysis_job_status: Option<String>,
+    /// 最近一次转写 run 的结果（completed / no_speech / ...）。
+    pub latest_transcription_outcome: Option<String>,
+    /// 当前活跃任务（转写或分析），供轻量状态轮询使用。
+    pub active_job_id: Option<String>,
+    pub active_job_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,12 +94,22 @@ pub struct TranscriptVersion {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TranscriptSegmentInput {
     pub start_ms: i64,
     pub end_ms: i64,
     pub speaker_label: Option<String>,
     pub original_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptionPreview {
+    pub segments: Vec<TranscriptSegmentInput>,
+    pub completed_chunks: i64,
+    pub total_chunks: i64,
+    pub outcome: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +159,12 @@ pub struct KnowledgeSettings {
     pub whisper_model_path: String,
     pub analysis_model: String,
     pub embedding_model: String,
+    /// 纪要来源：follow（跟随分析）/ local（本机指定模型）/ external（第三方指定模型）。
+    pub minutes_mode: String,
+    /// 本机纪要模型；空表示跟随分析模型。
+    pub minutes_model: String,
+    /// 第三方纪要模型；空表示跟随分析模型。账号与 Key 复用分析槽位。
+    pub minutes_external_model: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1045,8 +1072,10 @@ pub struct SpeakerSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptionEngineStatus {
-    pub engine: String, // embedded | whisperx
+    pub engine: String, // embedded | whisperx | sensevoice | auto
     pub whisperx_available: bool,
     pub whisperx_path: Option<String>,
     pub hf_token_set: bool,
+    pub sensevoice_available: bool,
+    pub sensevoice_model_path: Option<String>,
 }

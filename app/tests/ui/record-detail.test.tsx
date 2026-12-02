@@ -108,6 +108,8 @@ beforeEach(() => {
   vi.mocked(tauri.getRecordSpeakers).mockResolvedValue([]);
   vi.mocked(tauri.getTranscriptionEngineStatus).mockResolvedValue(engineStatusFixture());
   vi.mocked(tauri.getRecord).mockResolvedValue(recordFixture());
+  vi.mocked(tauri.getRecordProcessingStatus).mockResolvedValue(recordFixture());
+  vi.mocked(tauri.getTranscriptionPreview).mockResolvedValue({ segments: [], completedChunks: 0, totalChunks: 0, outcome: null });
   vi.mocked(tauri.listTranscriptBlocks).mockResolvedValue([]);
   vi.mocked(tauri.latestAnalysis).mockResolvedValue(null);
   vi.mocked(tauri.listProjects).mockResolvedValue([]);
@@ -121,26 +123,26 @@ describe("记录详情：事件刷新与轮询边界", () => {
   it("当前记录的处理事件立即刷新，不等待轮询", async () => {
     renderDetail();
     await waitForAudioReady();
-    const before = vi.mocked(tauri.getRecord).mock.calls.length;
+    const before = vi.mocked(tauri.getRecordProcessingStatus).mock.calls.length;
 
     emit("processing-progress", { recordId: "record-1" });
 
     await waitFor(() =>
-      expect(vi.mocked(tauri.getRecord).mock.calls.length).toBeGreaterThan(before),
+      expect(vi.mocked(tauri.getRecordProcessingStatus).mock.calls.length).toBeGreaterThan(before),
     );
   });
 
   it("其他记录的事件不会刷新当前详情", async () => {
     renderDetail();
     await waitForAudioReady();
-    const before = vi.mocked(tauri.getRecord).mock.calls.length;
+    const before = vi.mocked(tauri.getRecordProcessingStatus).mock.calls.length;
 
     emit("processing-progress", { recordId: "record-2" });
     await act(async () => {
       await Promise.resolve();
     });
 
-    expect(tauri.getRecord).toHaveBeenCalledTimes(before);
+    expect(tauri.getRecordProcessingStatus).toHaveBeenCalledTimes(before);
   });
 
   it("处理中的记录保留 2 秒兜底轮询", async () => {
@@ -162,6 +164,49 @@ describe("记录详情：事件刷新与轮询边界", () => {
 
     expect(interval).not.toHaveBeenCalledWith(expect.any(Function), 2_000);
     interval.mockRestore();
+  });
+});
+
+describe("记录详情：长任务暂停与继续", () => {
+  it("转写中展示已保存分块的只读草稿", async () => {
+    const transcribing = recordFixture({
+      status: "transcribing",
+      hasTranscript: false,
+      processingStage: "transcribing",
+      progressCurrent: 1,
+      progressTotal: 4,
+    });
+    vi.mocked(tauri.getRecord).mockResolvedValue(transcribing);
+    vi.mocked(tauri.getRecordProcessingStatus).mockResolvedValue(transcribing);
+    vi.mocked(tauri.getTranscriptionPreview).mockResolvedValue({
+      segments: [{ startMs: 1000, endMs: 3000, originalText: "这是已经保存的第一块草稿" }],
+      completedChunks: 1,
+      totalChunks: 4,
+      outcome: null,
+    });
+    renderDetail(transcribing);
+    await waitForAudioReady();
+    expect(await screen.findByText("这是已经保存的第一块草稿")).toBeTruthy();
+    expect(screen.getByText(/草稿 · 已完成 1\/4 块/)).toBeTruthy();
+  });
+
+  it("转写中可暂停，暂停后可从断点继续", async () => {
+    const transcribing = recordFixture({ status: "transcribing", processingStage: "transcribing" });
+    vi.mocked(tauri.getRecord).mockResolvedValue(transcribing);
+    vi.mocked(tauri.getRecordProcessingStatus).mockResolvedValue(transcribing);
+    vi.mocked(tauri.pauseTranscription).mockResolvedValue();
+    renderDetail(transcribing);
+    await waitForAudioReady();
+
+    fireEvent.click(await screen.findByRole("button", { name: "暂停，稍后继续" }));
+    await waitFor(() => expect(tauri.pauseTranscription).toHaveBeenCalledWith("record-1"));
+
+    const paused = recordFixture({ status: "paused" });
+    vi.mocked(tauri.getRecord).mockResolvedValue(paused);
+    vi.mocked(tauri.getRecordProcessingStatus).mockResolvedValue(paused);
+    emit("processing-progress", { recordId: "record-1" });
+    fireEvent.click(await screen.findByRole("button", { name: "继续转写" }));
+    await waitFor(() => expect(tauri.resumeTranscription).toHaveBeenCalledWith("record-1"));
   });
 });
 
@@ -351,11 +396,12 @@ describe("记录详情：预计剩余时间与完成通知（v1.4 包4）", () =
       vi.setSystemTime(new Date("2026-11-12T10:00:00Z"));
       // 进度点 1：(0, 10:00)；之后 10:03 到 3、10:06 到 6 → 60s/块
       vi.mocked(tauri.getRecord).mockResolvedValue(processingRecord(0));
+      vi.mocked(tauri.getRecordProcessingStatus).mockResolvedValue(processingRecord(0));
       renderDetail();
       await waitForAudioReady();
 
-      // 每次先改 mock（下一次 load 读到的状态）再发事件
-      vi.mocked(tauri.getRecord).mockResolvedValue(processingRecord(3));
+      // 每次先改 mock（下一次轻量状态查询读到的状态）再发事件
+      vi.mocked(tauri.getRecordProcessingStatus).mockResolvedValue(processingRecord(3));
       act(() => {
         vi.setSystemTime(new Date("2026-11-12T10:03:00Z"));
         emit("processing-progress", { recordId: "record-1" });
@@ -365,7 +411,7 @@ describe("记录详情：预计剩余时间与完成通知（v1.4 包4）", () =
         expect(stage.parentElement?.textContent).toContain("4 / 12");
       });
 
-      vi.mocked(tauri.getRecord).mockResolvedValue(processingRecord(6));
+      vi.mocked(tauri.getRecordProcessingStatus).mockResolvedValue(processingRecord(6));
       act(() => {
         vi.setSystemTime(new Date("2026-11-12T10:06:00Z"));
         emit("processing-progress", { recordId: "record-1" });
@@ -383,6 +429,7 @@ describe("记录详情：预计剩余时间与完成通知（v1.4 包4）", () =
     try {
       vi.setSystemTime(new Date("2026-11-12T10:00:00Z"));
       vi.mocked(tauri.getRecord).mockResolvedValue(processingRecord(2));
+      vi.mocked(tauri.getRecordProcessingStatus).mockResolvedValue(processingRecord(2));
       renderDetail();
       await waitForAudioReady();
       expect(screen.queryByText(/处理完成/)).toBeNull();
@@ -391,6 +438,7 @@ describe("记录详情：预计剩余时间与完成通知（v1.4 包4）", () =
         emit("processing-progress", { recordId: "record-1" });
       });
       vi.mocked(tauri.getRecord).mockResolvedValue(recordFixture({ status: "completed", hasAnalysis: true }));
+      vi.mocked(tauri.getRecordProcessingStatus).mockResolvedValue(recordFixture({ status: "completed", hasAnalysis: true }));
       act(() => {
         emit("processing-progress", { recordId: "record-1" });
       });

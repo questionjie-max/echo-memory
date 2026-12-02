@@ -53,6 +53,34 @@ impl LibraryRepository {
         if segments.is_empty() {
             return Err(AppError::Invalid("逐字稿不能没有片段".into()));
         }
+        let mut connection = self.connect()?;
+        let transaction = connection.transaction()?;
+        let saved = Self::insert_transcript_version_and_segments(
+            &transaction,
+            record_id,
+            provider,
+            model,
+            language,
+            pipeline_version,
+            preprocessing_json,
+            segments,
+        )?;
+        transaction.commit()?;
+        Ok(saved)
+    }
+
+    /// 在调用方提供的事务内发布逐字稿。断点续跑的最终发布会把
+    /// transcript version、segments、job 和 record 状态放在同一个事务里。
+    pub(super) fn insert_transcript_version_and_segments(
+        transaction: &rusqlite::Transaction<'_>,
+        record_id: &str,
+        provider: &str,
+        model: &str,
+        language: &str,
+        pipeline_version: &str,
+        preprocessing_json: &str,
+        segments: &[TranscriptSegmentInput],
+    ) -> AppResult<(TranscriptVersion, Vec<TranscriptSegment>)> {
         let now = Utc::now().to_rfc3339();
         let version = TranscriptVersion {
             id: Uuid::new_v4().to_string(),
@@ -65,13 +93,11 @@ impl LibraryRepository {
             preprocessing_json: preprocessing_json.to_owned(),
             created_at: now.clone(),
         };
-        let mut connection = self.connect()?;
-        let transaction = connection.transaction()?;
         transaction.execute(
             "DELETE FROM record_search WHERE source_id IN (SELECT id FROM transcript_segments WHERE record_id = ?1)",
             params![record_id],
         )?;
-        Self::invalidate_record_knowledge(&transaction, record_id, true)?;
+        Self::invalidate_record_knowledge(transaction, record_id, true)?;
         transaction.execute(
             "INSERT INTO transcript_versions (id, record_id, provider, model, status, language, pipeline_version, preprocessing_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![version.id, version.record_id, version.provider, version.model, version.status, version.language, version.pipeline_version, version.preprocessing_json, version.created_at],
@@ -99,7 +125,6 @@ impl LibraryRepository {
             )?;
             saved.push(saved_segment);
         }
-        transaction.commit()?;
         Ok((version, saved))
     }
 

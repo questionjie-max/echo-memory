@@ -30,7 +30,9 @@ Echo Memory does not lock you to a recorder: audio from phones, voice recorders,
 ## What it does
 
 - **Capture**: record your microphone, a selected app's system audio, or both as one dual-track recording in the app. Import `MP3` / `M4A` / `WAV` / `AAC` audio exported from phones, voice recorders, or cameras, plus `Markdown` / `TXT` / `DOCX` documents, ChatGPT / Claude exports, and local Claude Code / Codex sessions.
-- **Understand**: transcribe locally with Whisper and analyze with local Ollama by default, or connect your own third-party transcription and analysis providers independently. Get timestamps, optional speaker separation, chapters, decisions, action items, and open questions.
+- **Understand**: transcribe locally with SenseVoice for Chinese or Whisper for multilingual audio, and analyze with local Ollama by default, or connect your own third-party transcription and analysis providers independently. Get timestamps, optional speaker separation, chapters, decisions, action items, and open questions.
+- **Pick models per job**: transcription, analysis, and minutes each choose local or third-party independently. A downloaded local model shows as ready and is enabled with one click; minutes can follow analysis or use its own model.
+- **Long recordings resume**: transcription checkpoints are saved chunk by chunk; after quitting, pausing, or cancelling, only missing chunks are decoded again.
 - **Retrieve with evidence**: search across recordings, documents, and confirmed memories with full-text and vector retrieval. Citations open the originating record or audio, and quotes are compared word for word against the transcript; anything that does not match is not shown.
 - **Build long-term memory**: organize project knowledge, explore changes across records in a growth timeline, and generate versioned cognitive-evolution snapshots with evidence plus a first-person personal profile. New conclusions do not overwrite old judgments, and changes can be confirmed or rejected.
 - **Let agents use it**: a local, read-only MCP server gives authorized AI tools access to records, project context, action items, confirmed minutes, and confirmed memories.
@@ -106,7 +108,7 @@ Transcription and analysis can use local or third-party services independently; 
 2. Open the DMG and drag the app into Applications. First launch guides you through the environment check, local model setup, and inbox configuration.
 3. Click "开始记录" on the home screen and choose the microphone or system audio — or import an existing recording, document, or AI conversation.
 
-For a fully local setup, prepare a local Whisper model and Ollama. Third-party transcription and analysis are optional enhancements; the local path works without them. To record system audio, grant access under "System Settings → Privacy & Security → Screen & System Audio Recording"; grant microphone access for microphone recording.
+For a fully local setup, download a Chinese SenseVoice or Whisper model in Settings and prepare Ollama. Third-party transcription and analysis are optional enhancements; the local path works without them. To record system audio, grant access under "System Settings → Privacy & Security → Screen & System Audio Recording"; grant microphone access for microphone recording.
 
 ## Local-first and privacy
 
@@ -145,7 +147,7 @@ This is a long-term direction, not a claim that the current release can fully mo
 - macOS Apple Silicon
 - Node.js 22+, Rust stable, Cargo, and Xcode Command Line Tools
 - CMake for the first embedded Whisper build
-- Optional: a local Whisper `ggml-*.bin` model, Ollama, and `whisperX` with a HuggingFace token for speaker separation
+- Optional: a local SenseVoice or Whisper model, Ollama, and `whisperX` with a HuggingFace token for speaker separation
 
 ## Run locally
 

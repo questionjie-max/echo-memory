@@ -1,14 +1,15 @@
 pub mod agent_scan;
 pub mod analysis;
+pub mod asr;
 pub mod audio;
 pub mod chat_digest;
 pub mod chat_import;
 pub mod commands;
 pub mod db;
 pub mod degeneration;
+pub mod diagnosis;
 pub mod disk_space;
 pub mod dock;
-pub mod diagnosis;
 pub mod document;
 pub mod dual_recording;
 pub mod error;
@@ -26,9 +27,10 @@ pub mod minutes;
 pub mod provider_catalog;
 pub mod record_commands;
 pub mod recording;
+pub mod sensevoice;
 pub mod state;
-pub mod system_audio;
 pub mod storage;
+pub mod system_audio;
 pub mod transcript;
 pub mod types;
 pub mod whisper;
@@ -78,6 +80,7 @@ pub fn run() {
             commands::update_knowledge_settings,
             commands::pull_ollama_model,
             commands::download_whisper_model,
+            commands::download_sensevoice_model,
             commands::cancel_model_download,
             commands::create_project,
             commands::list_projects,
@@ -110,6 +113,8 @@ pub fn run() {
             commands::get_mcp_status,
             commands::set_mcp_enabled,
             commands::get_record,
+            commands::get_record_processing_status,
+            commands::get_transcription_preview,
             commands::record_audio_path,
             recording::microphone_permission,
             recording::request_microphone_permission,
@@ -150,6 +155,9 @@ pub fn run() {
             commands::list_transcript_blocks,
             commands::update_transcript_segment,
             commands::transcribe_record,
+            commands::pause_transcription,
+            commands::cancel_transcription,
+            commands::resume_transcription,
             commands::retranscribe_record,
             commands::analyze_record,
             commands::latest_analysis,

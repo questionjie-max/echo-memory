@@ -2,8 +2,9 @@ use crate::analysis::{
     analyze_with_generator_instruction_progress, AnalysisTextGenerator, OllamaAdapter,
 };
 use crate::audio::{
-    is_overlap_duplicate, merge_overlap_continuation, normalize_segment_timestamps, plan_chunks,
-    preprocess, preprocessor_status, read_normalized_wav, AudioPreprocessorStatus,
+    is_overlap_duplicate, is_near_silent, merge_overlap_continuation,
+    normalize_segment_timestamps, plan_chunks, preprocess, preprocessor_status,
+    read_normalized_wav, AudioPreprocessorStatus,
 };
 use crate::db::repository::LibraryRepository;
 use crate::error::AppError;
@@ -29,6 +30,7 @@ use crate::types::{
     ProfileSnapshot, Project, RecommendedModel, RecordBrief, RelatedRecord, SearchResult,
     SpeakerSummary, SuggestedWatchFolder, TemplateDraft, TemplateSection, TimelineItem,
     TranscriptBlock, TranscriptSegment, TranscriptSegmentInput, TranscriptionEngineStatus,
+    TranscriptionPreview,
 };
 use crate::whisper::{
     library_model_files, localize_speaker_label, WhisperAdapter, WhisperSession,
@@ -38,8 +40,10 @@ use chrono::{Duration as ChronoDuration, Local, SecondsFormat, TimeZone, Utc};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 
@@ -48,6 +52,78 @@ const AUTO_MEMORY_UPDATE_DELAY: Duration = Duration::from_secs(120);
 /// 跨块接续合并时向前回溯的已接受片段数。重叠区里的重复几乎总落在最近一两条，
 /// 不需要扫全表。
 const OVERLAP_MERGE_SCAN: usize = 3;
+
+struct TranscriptionWorkerGuard {
+    job_id: String,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for TranscriptionWorkerGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        crate::asr::control::unregister_control(&self.job_id);
+    }
+}
+
+fn merge_whisper_chunk(
+    accepted: &mut Vec<crate::whisper::WhisperSegment>,
+    chunk_segments: Vec<crate::whisper::WhisperSegment>,
+    chunk: &crate::audio::AudioChunk,
+) {
+    let offset_ms = chunk.sample_start as i64 * 1_000 / 16_000;
+    for mut segment in chunk_segments {
+        segment.start_ms += offset_ms;
+        segment.end_ms += offset_ms;
+        let midpoint = segment.start_ms + (segment.end_ms - segment.start_ms) / 2;
+        if midpoint < chunk.accept_start_ms || midpoint > chunk.accept_end_ms {
+            continue;
+        }
+        let merged = accepted
+            .iter_mut()
+            .rev()
+            .take(OVERLAP_MERGE_SCAN)
+            .any(|previous| merge_overlap_continuation(previous, &segment));
+        if merged {
+            continue;
+        }
+        let duplicate = accepted.last().is_some_and(|previous| {
+            is_overlap_duplicate(previous, &segment)
+        });
+        if !duplicate {
+            accepted.push(segment);
+        }
+    }
+}
+
+enum LocalAsrSession {
+    Whisper(WhisperSession),
+    SenseVoice(crate::sensevoice::SenseVoiceSession),
+}
+
+impl LocalAsrSession {
+    fn transcribe(
+        &self,
+        samples: &[f32],
+        language: &str,
+        hotword_prompt: Option<&str>,
+        control: Arc<crate::asr::control::TranscriptionControl>,
+    ) -> AppResult<Vec<crate::whisper::WhisperSegment>> {
+        match self {
+            Self::Whisper(session) => session.transcribe_with_options(
+                samples,
+                language,
+                hotword_prompt,
+                true,
+                crate::whisper::TranscribeOptions {
+                    beam_size: 1,
+                    control: Some(control),
+                    ..crate::whisper::TranscribeOptions::fast()
+                },
+            ),
+            Self::SenseVoice(session) => session.transcribe(samples),
+        }
+    }
+}
 
 fn emit_processing_progress(app: &AppHandle, record_id: &str) {
     let _ = app.emit(
@@ -219,6 +295,68 @@ pub fn cancel_model_download(model: String) -> Result<(), String> {
     Ok(())
 }
 
+fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// 模型下载专用 URL 校验：只允许 http/https，拒绝 localhost、环回、私有与保留地址；
+/// DNS 解析失败 fail closed。重定向由固定模型源控制，不接收用户自定义下载地址。
+fn validate_model_download_url(raw: &str) -> AppResult<()> {
+    let url = url::Url::parse(raw)
+        .map_err(|_| AppError::Invalid("模型下载地址无法解析".to_owned()))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(AppError::Invalid("模型下载只允许 http/https".to_owned()));
+    }
+    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+        return Err(AppError::Invalid("模型下载地址不能包含凭据或片段".to_owned()));
+    }
+    let host = url
+        .host()
+        .ok_or_else(|| AppError::Invalid("模型下载地址缺少主机名".to_owned()))?;
+    match host {
+        url::Host::Ipv4(ip) => {
+            let ip = std::net::IpAddr::V4(ip);
+            if ip.is_loopback() || crate::memory::is_non_global_ip(ip) {
+                return Err(AppError::Invalid("模型下载地址不能指向本机或内网".to_owned()));
+            }
+        }
+        url::Host::Ipv6(ip) => {
+            let ip = std::net::IpAddr::V6(ip);
+            if ip.is_loopback() || crate::memory::is_non_global_ip(ip) {
+                return Err(AppError::Invalid("模型下载地址不能指向本机或内网".to_owned()));
+            }
+        }
+        url::Host::Domain(domain) => {
+            if domain.eq_ignore_ascii_case("localhost") {
+                return Err(AppError::Invalid("模型下载地址不能指向本机".to_owned()));
+            }
+            let port = url.port_or_known_default().unwrap_or(443);
+            let addresses = (domain, port)
+                .to_socket_addrs()
+                .map_err(|_| AppError::Invalid("模型下载地址无法解析，已阻止".to_owned()))?;
+            for address in addresses {
+                let ip = address.ip();
+                if ip.is_loopback() || crate::memory::is_non_global_ip(ip) {
+                    return Err(AppError::Invalid(
+                        "模型下载地址解析到本机或内网，已阻止".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 断点续传下载：临时文件保留进度，网络中断或用户取消后重试都从上次位置继续；
 /// 校验失败（数据损坏）才删除临时文件重新来过。
 #[tauri::command]
@@ -230,9 +368,11 @@ pub fn download_whisper_model(
     if model_id != RECOMMENDED_MODEL_ID {
         return Err("不支持的 Whisper 模型".to_owned());
     }
+    validate_model_download_url(RECOMMENDED_MODEL_URL).map_err(|error| error.to_frontend())?;
     if !claim_whisper_download() {
         return Err("模型正在下载中".to_owned());
     }
+    let download_guard = DownloadLockGuard;
     clear_cancellation(&model_id);
     let models_dir = state.library.root().join("models");
     // 574MB 模型 + 临时文件：空间不足立即拒绝，不启动下载（续传也一样先查）。
@@ -243,6 +383,7 @@ pub fn download_whisper_model(
     .map_err(|error| error.to_frontend())?;
     let library = state.library.clone();
     std::thread::spawn(move || {
+        let _download_guard = download_guard;
         let temporary = models_dir.join(crate::whisper::recommended_model_partial());
         let result = download_whisper_model_resumable(&app, &models_dir, &temporary, &model_id);
         // 网络中断与用户取消都保留临时文件以便续传；校验失败说明内容损坏，删除重来。
@@ -286,7 +427,277 @@ pub fn download_whisper_model(
         };
         let _ = app.emit("whisper-model-download-progress", progress);
         clear_cancellation(&model_id);
-        release_whisper_download();
+    });
+    Ok(())
+}
+
+fn proxy_for_url(url: &str) -> Option<ureq::Proxy> {
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))?;
+    // 镜像站本身通常在国内可直连；套代理反而可能被改写/超时。
+    if host == "hf-mirror.com" || host.ends_with(".hf-mirror.com") {
+        return None;
+    }
+    let no_proxy = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    if no_proxy
+        .split(',')
+        .map(str::trim)
+        .any(|entry| entry == "*" || (!entry.is_empty() && (host == entry || host.ends_with(&format!(".{entry}")))))
+    {
+        return None;
+    }
+    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"] {
+        if let Ok(value) = std::env::var(key) {
+            let value = value.trim();
+            if !value.is_empty() {
+                if let Ok(proxy) = ureq::Proxy::new(value) {
+                    return Some(proxy);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn download_agent(url: &str) -> ureq::Agent {
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(60));
+    if let Some(proxy) = proxy_for_url(url) {
+        builder = builder.proxy(proxy);
+    }
+    builder.build()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_fixed_file_resumable(
+    app: &AppHandle,
+    event: &str,
+    model_id: &str,
+    url: &str,
+    destination: &Path,
+    temporary: &Path,
+    expected_bytes: u64,
+    expected_sha256: &str,
+    expected_magic: Option<&[u8]>,
+) -> Result<(), WhisperDownloadError> {
+    let network = |message: String| WhisperDownloadError::Network(message);
+    if destination.is_file() {
+        if std::fs::metadata(destination).map(|meta| meta.len()).ok() == Some(expected_bytes) {
+            if sha256_file(destination)
+                .map(|checksum| checksum == expected_sha256)
+                .unwrap_or(false)
+            {
+                return Ok(());
+            }
+        }
+        let _ = std::fs::remove_file(destination);
+    }
+    validate_model_download_url(url).map_err(|error| WhisperDownloadError::Network(error.to_string()))?;
+    if is_cancelled(model_id) {
+        return Err(WhisperDownloadError::Cancelled);
+    }
+    let resume_from = std::fs::metadata(temporary).map(|meta| meta.len()).unwrap_or(0);
+    let agent = download_agent(url);
+    let mut request = agent.get(url);
+    if resume_from > 0 && resume_from < expected_bytes {
+        request = request.set("Range", &format!("bytes={resume_from}-"));
+    } else if resume_from >= expected_bytes {
+        let _ = std::fs::remove_file(temporary);
+    }
+    let response = request.call().map_err(|_| {
+        network("连接模型下载源失败（已自动尝试镜像），请检查网络或代理后重试".to_owned())
+    })?;
+    let partial = response.status() == 206;
+    let mut reader = response.into_reader();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(temporary)
+        .map_err(|error| network(error.to_string()))?;
+    if !partial && resume_from > 0 {
+        file.set_len(0)
+            .map_err(|error| network(format!("无法重置下载临时文件：{error}")))?;
+    }
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut completed = if partial { resume_from } else { 0 };
+    loop {
+        if is_cancelled(model_id) {
+            let _ = file.sync_all();
+            return Err(WhisperDownloadError::Cancelled);
+        }
+        let count = reader
+            .read(&mut buffer)
+            .map_err(|error| network(format!("下载中断：{error}")))?;
+        if count == 0 {
+            break;
+        }
+        file.write_all(&buffer[..count])
+            .map_err(|error| network(format!("写入临时文件失败：{error}")))?;
+        completed += count as u64;
+        let _ = app.emit(
+            event,
+            ModelDownloadProgress {
+                model: model_id.to_owned(),
+                status: "downloading".to_owned(),
+                completed: Some(completed),
+                total: Some(expected_bytes),
+                error: None,
+            },
+        );
+    }
+    file.sync_all()
+        .map_err(|error| network(format!("落盘失败：{error}")))?;
+    if completed != expected_bytes {
+        return Err(network("下载文件不完整，已保留进度供续传".to_owned()));
+    }
+    if let Some(magic) = expected_magic {
+        let mut header = [0_u8; 4];
+        let mut file = std::fs::File::open(temporary).map_err(|error| network(error.to_string()))?;
+        let _ = file.read(&mut header);
+        if !header.starts_with(magic) {
+            return Err(WhisperDownloadError::Corrupted("下载内容格式不正确".into()));
+        }
+    }
+    let checksum = sha256_file(temporary).map_err(|error| network(error.to_string()))?;
+    if checksum != expected_sha256 {
+        return Err(WhisperDownloadError::Corrupted(
+            "下载文件 SHA-256 校验失败".into(),
+        ));
+    }
+    std::fs::rename(temporary, destination).map_err(|error| network(error.to_string()))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_first_available(
+    app: &AppHandle,
+    event: &str,
+    model_id: &str,
+    candidates: &[&str],
+    destination: &Path,
+    temporary: &Path,
+    expected_bytes: u64,
+    expected_sha256: &str,
+) -> Result<(), WhisperDownloadError> {
+    let mut last_error = None;
+    for url in candidates {
+        match download_fixed_file_resumable(
+            app,
+            event,
+            model_id,
+            url,
+            destination,
+            temporary,
+            expected_bytes,
+            expected_sha256,
+            None,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(WhisperDownloadError::Cancelled) => {
+                return Err(WhisperDownloadError::Cancelled);
+            }
+            Err(WhisperDownloadError::Corrupted(message)) => {
+                let _ = std::fs::remove_file(temporary);
+                last_error = Some(WhisperDownloadError::Corrupted(message));
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        WhisperDownloadError::Network("没有可用的模型下载源".to_owned())
+    }))
+}
+
+fn download_sensevoice_model_resumable(
+    app: &AppHandle,
+    models_dir: &Path,
+    model_id: &str,
+) -> Result<(), WhisperDownloadError> {
+    let dir = models_dir.join("sensevoice");
+    std::fs::create_dir_all(&dir).map_err(|error| WhisperDownloadError::Network(error.to_string()))?;
+    download_first_available(
+        app,
+        "asr-model-download-progress",
+        model_id,
+        &[
+            crate::sensevoice::SENSEVOICE_MODEL_MIRROR_URL,
+            crate::sensevoice::SENSEVOICE_MODEL_URL,
+        ],
+        &dir.join(crate::sensevoice::SENSEVOICE_MODEL_FILE),
+        &dir.join(".model.int8.onnx.download"),
+        crate::sensevoice::SENSEVOICE_MODEL_BYTES,
+        crate::sensevoice::SENSEVOICE_MODEL_SHA256,
+    )?;
+    download_first_available(
+        app,
+        "asr-model-download-progress",
+        model_id,
+        &[
+            crate::sensevoice::SENSEVOICE_TOKENS_MIRROR_URL,
+            crate::sensevoice::SENSEVOICE_TOKENS_URL,
+        ],
+        &dir.join(crate::sensevoice::SENSEVOICE_TOKENS_FILE),
+        &dir.join(".tokens.txt.download"),
+        crate::sensevoice::SENSEVOICE_TOKENS_BYTES,
+        crate::sensevoice::SENSEVOICE_TOKENS_SHA256,
+    )?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn download_sensevoice_model(
+    app: AppHandle,
+    state: State<AppState>,
+    model_id: String,
+) -> Result<(), String> {
+    if model_id != "sensevoice-small-int8" {
+        return Err("不支持的 SenseVoice 模型".to_owned());
+    }
+    if !claim_whisper_download() {
+        return Err("模型正在下载中".to_owned());
+    }
+    let guard = DownloadLockGuard;
+    clear_cancellation(&model_id);
+    let models_dir = state.library.root().join("models");
+    let needed_bytes = crate::sensevoice::SENSEVOICE_MODEL_BYTES
+        + crate::sensevoice::SENSEVOICE_TOKENS_BYTES;
+    crate::disk_space::ensure_free_space(
+        &models_dir,
+        crate::disk_space::required_model_download_bytes(needed_bytes),
+    )
+    .map_err(|error| error.to_frontend())?;
+    std::thread::spawn(move || {
+        let _guard = guard;
+        let result = download_sensevoice_model_resumable(&app, &models_dir, &model_id);
+        let progress = match result {
+            Ok(()) => ModelDownloadProgress {
+                model: model_id.clone(),
+                status: "completed".into(),
+                completed: None,
+                total: None,
+                error: None,
+            },
+            Err(WhisperDownloadError::Cancelled) => ModelDownloadProgress {
+                model: model_id.clone(),
+                status: "cancelled".into(),
+                completed: None,
+                total: None,
+                error: None,
+            },
+            Err(error) => ModelDownloadProgress {
+                model: model_id.clone(),
+                status: "failed".into(),
+                completed: None,
+                total: None,
+                error: Some(error.to_string()),
+            },
+        };
+        let _ = app.emit("asr-model-download-progress", progress);
+        clear_cancellation(&model_id);
     });
     Ok(())
 }
@@ -304,6 +715,11 @@ fn register_downloaded_whisper_model(
     let mut settings = repository
         .knowledge_settings()
         .map_err(|error| error.to_frontend())?;
+    // 下载只负责把模型放进「已下载」；已经有可用选择时不抢启用。
+    let current = settings.whisper_model_path.trim();
+    if !current.is_empty() && Path::new(current).is_file() {
+        return Ok(());
+    }
     settings.whisper_model_path = model_path.to_string_lossy().to_string();
     repository
         .update_knowledge_settings(&settings)
@@ -349,6 +765,14 @@ fn release_whisper_download() {
     }
 }
 
+struct DownloadLockGuard;
+
+impl Drop for DownloadLockGuard {
+    fn drop(&mut self) {
+        release_whisper_download();
+    }
+}
+
 fn download_whisper_model_resumable(
     app: &AppHandle,
     models_dir: &std::path::Path,
@@ -360,7 +784,17 @@ fn download_whisper_model_resumable(
     std::fs::create_dir_all(models_dir).map_err(|error| network(error.to_string()))?;
     let destination = models_dir.join(crate::whisper::recommended_model_file());
     if destination.is_file() {
-        return Ok(());
+        let size = std::fs::metadata(&destination).map(|meta| meta.len()).unwrap_or(0);
+        if size == RECOMMENDED_MODEL_BYTES {
+            if sha256_file(&destination)
+                .map(|checksum| checksum == RECOMMENDED_MODEL_SHA256)
+                .unwrap_or(false)
+            {
+                return Ok(());
+            }
+        }
+        let _ = std::fs::remove_file(&destination);
+        return Err(corrupted("已有 Whisper 模型文件不完整，已移除，请重新下载".to_owned()));
     }
     if is_cancelled(model_id) {
         return Err(WhisperDownloadError::Cancelled);
@@ -370,16 +804,17 @@ fn download_whisper_model_resumable(
     let resume_from = std::fs::metadata(temporary)
         .map(|meta| meta.len())
         .unwrap_or(0);
-    let mut request = ureq::get(RECOMMENDED_MODEL_URL);
+    let agent = download_agent(RECOMMENDED_MODEL_URL);
+    let mut request = agent.get(RECOMMENDED_MODEL_URL);
     if resume_from > 0 && resume_from < RECOMMENDED_MODEL_BYTES {
         request = request.set("Range", &format!("bytes={resume_from}-"));
     } else if resume_from >= RECOMMENDED_MODEL_BYTES {
         // 临时文件异常偏大，作废重下。
         let _ = std::fs::remove_file(temporary);
     }
-    let response = request
-        .call()
-        .map_err(|error| network(format!("无法下载 Whisper 模型：{error}")))?;
+    let response = request.call().map_err(|_| {
+        network("连接 Whisper 模型下载源失败，请检查网络或代理后重试".to_owned())
+    })?;
     let partial = response.status() == 206;
     let content_length = response
         .header("content-length")
@@ -1162,6 +1597,82 @@ pub fn get_record(state: State<AppState>, id: String) -> Result<RecordBrief, Str
         .map_err(|e| e.to_frontend())
 }
 
+/// 轻量状态轮询：只查记录与任务状态，不探测 Ollama、模型或加载逐字稿。
+#[tauri::command]
+pub fn get_record_processing_status(
+    state: State<AppState>,
+    id: String,
+) -> Result<RecordBrief, String> {
+    state
+        .library
+        .repository()
+        .get_record(&id)
+        .map_err(|error| error.to_frontend())
+}
+
+/// 处理中的只读草稿：从已提交块重放出正在生成的逐字稿。
+/// 草稿不进入搜索、MCP、分析或导出，只有最终发布才成为权威逐字稿。
+#[tauri::command]
+pub fn get_transcription_preview(
+    state: State<AppState>,
+    record_id: String,
+) -> Result<TranscriptionPreview, String> {
+    let repository = state.library.repository();
+    let Some(job) = repository
+        .list_jobs_for_record(&record_id)
+        .map_err(|error| error.to_frontend())?
+        .into_iter()
+        .rev()
+        .find(|job| job.job_type == "transcribe")
+    else {
+        return Ok(TranscriptionPreview {
+            segments: Vec::new(),
+            completed_chunks: 0,
+            total_chunks: 0,
+            outcome: None,
+        });
+    };
+    let run = repository.get_transcription_run(&job.id).ok();
+    let chunks = repository
+        .list_transcription_chunks(&job.id)
+        .map_err(|error| error.to_frontend())?;
+    let mut accepted = Vec::new();
+    let mut completed_chunks = 0;
+    for chunk in chunks.iter().filter(|chunk| chunk.status == "completed") {
+        let Ok(parsed) = serde_json::from_str::<Vec<crate::whisper::WhisperSegment>>(
+            chunk.result_json.as_deref().unwrap_or("[]"),
+        ) else {
+            continue;
+        };
+        completed_chunks += 1;
+        merge_whisper_chunk(
+            &mut accepted,
+            parsed,
+            &crate::audio::AudioChunk {
+                sample_start: chunk.sample_start as usize,
+                sample_end: chunk.sample_end as usize,
+                accept_start_ms: chunk.accept_start_ms,
+                accept_end_ms: chunk.accept_end_ms,
+            },
+        );
+    }
+    normalize_segment_timestamps(&mut accepted);
+    Ok(TranscriptionPreview {
+        segments: accepted
+            .into_iter()
+            .map(|segment| TranscriptSegmentInput {
+                start_ms: segment.start_ms,
+                end_ms: segment.end_ms,
+                speaker_label: Some("未知".to_owned()),
+                original_text: segment.text,
+            })
+            .collect(),
+        completed_chunks,
+        total_chunks: run.as_ref().map(|run| run.chunk_total).unwrap_or(0),
+        outcome: run.and_then(|run| run.outcome),
+    })
+}
+
 #[tauri::command]
 pub fn record_audio_path(state: State<AppState>, record_id: String) -> Result<String, String> {
     let relative = state
@@ -1575,6 +2086,131 @@ pub fn transcribe_record(
     Ok(())
 }
 
+#[tauri::command]
+pub fn pause_transcription(
+    app: AppHandle,
+    state: State<AppState>,
+    record_id: String,
+) -> Result<(), String> {
+    let repository = state.library.repository();
+    let job = repository
+        .list_jobs_for_record(&record_id)
+        .map_err(|error| error.to_frontend())?
+        .into_iter()
+        .find(|job| {
+            job.job_type == "transcribe"
+                && matches!(job.status.as_str(), "preparing" | "transcribing")
+        })
+        .ok_or_else(|| "没有正在进行的转写任务".to_owned())?;
+    state.request_transcription_stop(&job.id);
+    let _ = repository.request_transcription_run_stop(&job.id);
+    repository
+        .update_job_status(&job.id, "paused", Some("用户暂停，已完成分块已保存"))
+        .map_err(|error| error.to_frontend())?;
+    let fallback_status = if repository.latest_transcript_version(&record_id).is_ok() {
+        "completed"
+    } else {
+        "paused"
+    };
+    let _ = repository.update_record_status(&record_id, fallback_status);
+    emit_processing_progress(&app, &record_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_transcription(
+    app: AppHandle,
+    state: State<AppState>,
+    record_id: String,
+) -> Result<(), String> {
+    let repository = state.library.repository();
+    let job = repository
+        .list_jobs_for_record(&record_id)
+        .map_err(|error| error.to_frontend())?
+        .into_iter()
+        .find(|job| {
+            job.job_type == "transcribe"
+                && matches!(job.status.as_str(), "preparing" | "transcribing")
+        })
+        .ok_or_else(|| "没有正在进行的转写任务".to_owned())?;
+    state.request_transcription_stop(&job.id);
+    let _ = repository.request_transcription_run_stop(&job.id);
+    repository
+        .update_job_status(&job.id, "cancelled", Some("用户取消，已完成分块已保留"))
+        .map_err(|error| error.to_frontend())?;
+    let fallback_status = if repository.latest_transcript_version(&record_id).is_ok() {
+        "completed"
+    } else {
+        "cancelled"
+    };
+    let _ = repository.update_record_status(&record_id, fallback_status);
+    emit_processing_progress(&app, &record_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn resume_transcription(
+    app: AppHandle,
+    state: State<AppState>,
+    record_id: String,
+) -> Result<(), String> {
+    let repository = state.library.repository();
+    let job = repository
+        .claim_paused_transcription(&record_id)
+        .map_err(|error| error.to_frontend())?
+        .ok_or_else(|| "没有已暂停的转写任务".to_owned())?;
+    if let Ok(run) = repository.get_transcription_run(&job.id) {
+        if let Some(owner) = run.owner_token {
+            let _ = repository.clear_transcription_run_stop(&job.id, &owner);
+        }
+    }
+    let settings = repository
+        .knowledge_settings()
+        .map_err(|error| error.to_frontend())?;
+    emit_processing_progress(&app, &record_id);
+    let library_root = state.library.root().to_path_buf();
+    let app_state = state.inner().clone();
+    let progress_app = app.clone();
+    let heavy_jobs = crate::state::heavy_job_limiter().clone();
+    std::thread::spawn(move || {
+        let _permit = heavy_jobs.acquire();
+        match ManagedLibrary::open(library_root.clone()) {
+            Ok(library) => {
+                let transcription = run_pipeline_with_finite_retry(
+                    Some(&progress_app),
+                    &library,
+                    &record_id,
+                    job,
+                    &TRANSCRIPTION_RETRY_DELAYS,
+                    |attempt_job| {
+                        process_record_with_transcription_job(
+                            Some(&progress_app),
+                            &library,
+                            &record_id,
+                            attempt_job,
+                            &settings,
+                        )
+                    },
+                );
+                if transcription.is_ok() {
+                    schedule_memory_update(app_state);
+                }
+            }
+            Err(error) => {
+                mark_processing_failed(
+                    &library_root,
+                    &record_id,
+                    None,
+                    "transcribe",
+                    &error.to_string(),
+                );
+            }
+        }
+        emit_processing_progress(&progress_app, &record_id);
+    });
+    Ok(())
+}
+
 /// Runs the local ASR job and persists its normalized segments.
 /// Keeping this outside the Tauri wrapper makes the full import-to-database path testable.
 pub fn transcribe_with_library(library: &ManagedLibrary, record_id: &str) -> AppResult<()> {
@@ -1697,12 +2333,13 @@ where
                 retries += 1;
                 let wait_note = format!("{error}（{} 秒后自动重试）", delay.as_secs());
                 let repository = library.repository();
-                repository.update_job_status(&job.id, "failed", Some(&wait_note))?;
+                repository.update_job_status(&job.id, "waiting_retry", Some(&wait_note))?;
+                repository.update_record_status(record_id, "waiting_retry")?;
                 if let Some(app) = progress_app {
                     emit_processing_progress(app, record_id);
                 }
                 std::thread::sleep(delay);
-                // 重试走同一 job：置回 preparing 会继续累加 attempt_count。
+                // 重试走同一 job；attempt_count 在真正开始下一次运行时才增加。
                 repository.update_job_status(&job.id, "preparing", None)?;
                 repository.update_record_status(record_id, "preparing")?;
                 job = repository.get_job(&job.id)?;
@@ -1725,20 +2362,16 @@ pub fn resume_interrupted_transcriptions(app: AppHandle, library_root: PathBuf) 
             return;
         };
         for (record_id, job_id) in candidates {
-            let Ok(job) = library.repository().get_job(&job_id) else {
-                continue;
-            };
             let Ok(settings) = library.repository().knowledge_settings() else {
                 continue;
             };
             let repository = library.repository();
-            if repository
-                .update_job_status(&job_id, "preparing", None)
-                .is_err()
-            {
+            if !repository.claim_interrupted_transcription(&job_id).unwrap_or(false) {
                 continue;
             }
-            let _ = repository.update_record_status(&record_id, "preparing");
+            let Ok(job) = repository.get_job(&job_id) else {
+                continue;
+            };
             let _permit = crate::state::heavy_job_limiter().acquire();
             emit_processing_progress(&app, &record_id);
             let _ = run_pipeline_with_finite_retry(
@@ -1769,6 +2402,8 @@ fn process_record_with_transcription_job(
     job: &ProcessingJob,
     settings: &crate::types::KnowledgeSettings,
 ) -> AppResult<()> {
+    // 只在真正开始一次逻辑转写时计数；状态迁移不再重复累加。
+    library.repository().begin_job_run(&job.id)?;
     // 第三方通道未配齐时不再拦死导入：转录分流会自动回退内置 Whisper
     //（external_asr_channel_ready），分析阶段由 analyze_with_library 自行判定通道。
     run_transcription(
@@ -1793,7 +2428,7 @@ pub fn retranscribe_record(
     engine: Option<String>,
 ) -> Result<(), String> {
     if let Some(engine) = engine.as_deref() {
-        if !matches!(engine, "embedded" | "whisperx") {
+        if !matches!(engine, "embedded" | "whisperx" | "sensevoice" | "auto") {
             return Err("转写引擎无效".to_owned());
         }
     }
@@ -1849,6 +2484,7 @@ pub fn retranscribe_record(
                     job.clone(),
                     &TRANSCRIPTION_RETRY_DELAYS,
                     |attempt_job| {
+                        library.repository().begin_job_run(&attempt_job.id)?;
                         run_transcription_with_engine(
                             Some(&progress_app),
                             &library,
@@ -1977,17 +2613,10 @@ fn ensure_preprocess_space(
 }
 
 fn reserve_transcription(library: &ManagedLibrary, record_id: &str) -> AppResult<ProcessingJob> {
-    let repository = library.repository();
-    let job = repository
-        .list_jobs_for_record(record_id)?
-        .into_iter()
-        .find(|job| {
-            job.job_type == "transcribe" && matches!(job.status.as_str(), "queued" | "failed")
-        })
-        .ok_or_else(|| crate::error::AppError::Invalid("没有可重试的转写任务".to_owned()))?;
-    repository.update_job_status(&job.id, "preparing", None)?;
-    repository.update_record_status(record_id, "preparing")?;
-    Ok(job)
+    library
+        .repository()
+        .claim_queued_transcription(record_id)?
+        .ok_or_else(|| crate::error::AppError::Invalid("没有可重试的转写任务".to_owned()))
 }
 
 fn run_transcription(
@@ -2053,7 +2682,7 @@ fn run_transcription_with_engine(
                     .ok()
                     .flatten()
             })
-            .unwrap_or_else(|| "embedded".to_owned());
+            .unwrap_or_else(|| "auto".to_owned());
         if engine == "whisperx" {
             return run_whisperx_transcription(
                 progress_app,
@@ -2064,7 +2693,30 @@ fn run_transcription_with_engine(
                 language,
             );
         }
-        let adapter = WhisperAdapter::detect_with_model_path(model_path)?;
+        let auto_chinese = engine == "auto"
+            && (language.starts_with("zh") || language.starts_with("yue"));
+        let want_sensevoice = engine == "sensevoice" || auto_chinese;
+        let sensevoice_dir = if want_sensevoice {
+            crate::sensevoice::model_dir(library.root())
+        } else {
+            None
+        };
+        if want_sensevoice && sensevoice_dir.is_none() {
+            if let Some(app) = progress_app {
+                let _ = app.emit(
+                    "transcription-fallback-notice",
+                    serde_json::json!({
+                        "recordId": record_id,
+                        "message": "SenseVoice 模型尚未安装，本次改用 Whisper 转写。可在设置 → AI 模型下载中文引擎模型。"
+                    }),
+                );
+            }
+        }
+        let adapter = if sensevoice_dir.is_none() {
+            Some(WhisperAdapter::detect_with_model_path(model_path)?)
+        } else {
+            None
+        };
         let relative_audio = repository.audio_path_for_record(record_id)?;
         let audio_path = library.root().join(relative_audio);
         let output_dir = library.root().join("raw").join(record_id);
@@ -2075,74 +2727,256 @@ fn run_transcription_with_engine(
         repository.update_job_progress(&job.id, "chunking", 1, 1)?;
         let samples = read_normalized_wav(&preprocessed)?;
         let chunks = plan_chunks(&samples);
+        let model = if sensevoice_dir.is_some() {
+            "sensevoice-small-int8".to_owned()
+        } else {
+            adapter
+                .as_ref()
+                .map(WhisperAdapter::model_name)
+                .unwrap_or_else(|| "whisper.cpp".to_owned())
+        };
+        let engine_name = if sensevoice_dir.is_some() {
+            "sensevoice"
+        } else {
+            "whisper.cpp"
+        };
+        let pipeline_version = if sensevoice_dir.is_some() {
+            "sensevoice-v1"
+        } else {
+            "enhanced-v2"
+        };
+        let mut metadata_json = serde_json::to_string(&metadata)
+            .map_err(|error| crate::error::AppError::Import(format!("预处理信息无效：{error}")))?;
+        let input_fingerprint = repository.get_record(record_id)?.audio_hash;
+        let mut plan_hasher = Sha256::new();
+        for chunk in &chunks {
+            plan_hasher.update((chunk.sample_start as u64).to_le_bytes());
+            plan_hasher.update((chunk.sample_end as u64).to_le_bytes());
+            plan_hasher.update(chunk.accept_start_ms.to_le_bytes());
+            plan_hasher.update(chunk.accept_end_ms.to_le_bytes());
+        }
+        plan_hasher.update(model.as_bytes());
+        plan_hasher.update(language.as_bytes());
+        plan_hasher.update(pipeline_version.as_bytes());
+        let plan_hash = format!("{:x}", plan_hasher.finalize());
+        crate::asr::log::log_event(
+            record_id,
+            &job.id,
+            "transcription_started",
+            serde_json::json!({
+                "engine": engine_name,
+                "model": model,
+                "language": language,
+                "chunks": chunks.len(),
+            }),
+        );
+        let owner_token = uuid::Uuid::new_v4().to_string();
+        let _run = match repository.get_transcription_run(&job.id) {
+            Ok(existing) => {
+                if existing.input_fingerprint != input_fingerprint
+                    || existing.plan_hash != plan_hash
+                    || existing.model != model
+                    || existing.language != language
+                {
+                    return Err(crate::error::AppError::Invalid(
+                        "音频或转写参数已变化，请使用“重新生成逐字稿”开始新任务".into(),
+                    ));
+                }
+                repository
+                    .claim_transcription_run(&job.id, &owner_token)?
+                    .ok_or_else(|| {
+                        crate::error::AppError::Invalid("转写任务正由其他实例处理".into())
+                    })?
+            }
+            Err(crate::error::AppError::NotFound(_)) => {
+                let created = repository.create_transcription_run(
+                    crate::db::repository::NewTranscriptionRun {
+                        job_id: job.id.clone(),
+                        record_id: record_id.to_owned(),
+                        owner_token: owner_token.clone(),
+                        input_fingerprint,
+                        plan_hash,
+                        engine: engine_name.into(),
+                        model: model.clone(),
+                        language: language.to_owned(),
+                        pipeline_version: pipeline_version.into(),
+                        preprocessing_json: metadata_json.clone(),
+                        chunk_total: chunks.len(),
+                    },
+                )?;
+                repository
+                    .claim_transcription_run(&job.id, &owner_token)?
+                    .unwrap_or(created)
+            }
+            Err(error) => return Err(error),
+        };
+        let control = Arc::new(crate::asr::control::TranscriptionControl::new());
+        crate::asr::control::register_control(&job.id, control.clone());
+        let heartbeat_stop = Arc::new(AtomicBool::new(false));
+        let heartbeat_job = job.id.clone();
+        let heartbeat_owner = owner_token.clone();
+        let heartbeat_library = library.clone();
+        let heartbeat_flag = heartbeat_stop.clone();
+        std::thread::spawn(move || {
+            while !heartbeat_flag.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_secs(10));
+                if heartbeat_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let repository = heartbeat_library.repository();
+                if !repository
+                    .touch_transcription_run(&heartbeat_job, &heartbeat_owner)
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        });
+        let _worker_guard = TranscriptionWorkerGuard {
+            job_id: job.id.clone(),
+            stop: heartbeat_stop,
+        };
         repository.update_job_status(&job.id, "transcribing", None)?;
         repository.update_record_status(record_id, "transcribing")?;
+        repository.update_job_progress(&job.id, "transcribing", 0, chunks.len() as i64)?;
         if let Some(app) = progress_app {
             emit_processing_progress(app, record_id);
         }
-        let hotword_prefix = repository.hotwords_prompt().unwrap_or_default();
-        // 模型只加载一次：每个音频块共用同一个 context，解码状态每块新建
-        // （whisper.cpp 的 state 有跨调用残留，复用会改变转写结果）。
-        let session = WhisperSession::load(adapter.model_path().ok_or_else(|| {
-            crate::error::AppError::Import("找不到 Whisper 模型文件".to_owned())
-        })?)?;
+        let hotword_prefix = if sensevoice_dir.is_some() {
+            String::new()
+        } else {
+            repository.hotwords_prompt().unwrap_or_default()
+        };
+        let _asr_permit = crate::state::asr_job_limiter().acquire();
+        let session = if let Some(dir) = sensevoice_dir.as_deref() {
+            LocalAsrSession::SenseVoice(crate::sensevoice::SenseVoiceSession::load(dir)?)
+        } else {
+            LocalAsrSession::Whisper(WhisperSession::load(
+                adapter
+                    .as_ref()
+                    .and_then(WhisperAdapter::model_path)
+                    .ok_or_else(|| {
+                        crate::error::AppError::Import("找不到 Whisper 模型文件".to_owned())
+                    })?,
+            )?)
+        };
+        let stored_chunks = repository.list_transcription_chunks(&job.id)?;
+        let stored_by_index: std::collections::HashMap<usize, _> = stored_chunks
+            .into_iter()
+            .map(|chunk| (chunk.chunk_index as usize, chunk))
+            .collect();
         let mut accepted = Vec::new();
-        let mut prompt = String::new();
         for (index, chunk) in chunks.iter().enumerate() {
+            if control.should_abort() {
+                return Err(crate::error::AppError::Cancelled("转写已暂停".into()));
+            }
             repository.update_job_progress(
                 &job.id,
                 "transcribing",
                 index as i64,
                 chunks.len() as i64,
             )?;
-            let offset_ms = chunk.sample_start as i64 * 1_000 / 16_000;
-            let initial_prompt = if prompt.is_empty() {
-                hotword_prefix.clone()
-            } else if hotword_prefix.is_empty() {
-                prompt.clone()
-            } else {
-                format!("{hotword_prefix}\n{prompt}")
-            };
+            if let Some(stored) = stored_by_index.get(&index) {
+                match stored.status.as_str() {
+                    "silent" => continue,
+                    "completed" => {
+                        let raw = stored.result_json.as_deref().unwrap_or("[]");
+                        let chunk_segments: Vec<crate::whisper::WhisperSegment> =
+                            serde_json::from_str(raw).map_err(|error| {
+                                crate::error::AppError::Import(format!(
+                                    "读取转写检查点失败：{error}"
+                                ))
+                            })?;
+                        merge_whisper_chunk(&mut accepted, chunk_segments, chunk);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if is_near_silent(&samples[chunk.sample_start..chunk.sample_end]) {
+                let saved = repository.save_transcription_chunk(
+                    &job.id,
+                    &owner_token,
+                    crate::db::repository::ChunkCheckpoint {
+                        chunk_index: index,
+                        sample_start: chunk.sample_start,
+                        sample_end: chunk.sample_end,
+                        accept_start_ms: chunk.accept_start_ms,
+                        accept_end_ms: chunk.accept_end_ms,
+                        status: "silent".into(),
+                        attempt_count: stored_by_index
+                            .get(&index)
+                            .map(|chunk| chunk.attempt_count + 1)
+                            .unwrap_or(1),
+                        result_json: Some("[]".into()),
+                        error_code: None,
+                        error_detail: None,
+                        decode_ms: Some(0),
+                    },
+                )?;
+                if !saved {
+                    return Err(crate::error::AppError::Cancelled(
+                        "转写任务已由其他实例接管".into(),
+                    ));
+                }
+                repository.update_job_progress(
+                    &job.id,
+                    "transcribing",
+                    index as i64 + 1,
+                    chunks.len() as i64,
+                )?;
+                continue;
+            }
+            let initial_prompt = (!hotword_prefix.is_empty()).then_some(hotword_prefix.as_str());
+            let decode_started = std::time::Instant::now();
             let chunk_segments = session.transcribe(
                 &samples[chunk.sample_start..chunk.sample_end],
                 language,
-                (!initial_prompt.is_empty()).then_some(initial_prompt.as_str()),
+                initial_prompt,
+                control.clone(),
             )?;
-            for mut segment in chunk_segments {
-                segment.start_ms += offset_ms;
-                segment.end_ms += offset_ms;
-                let midpoint = segment.start_ms + (segment.end_ms - segment.start_ms) / 2;
-                if midpoint >= chunk.accept_start_ms && midpoint <= chunk.accept_end_ms {
-                    // 重叠区里同一句话被两块各解一次：上一条的结尾和本条的开头
-                    // 说的是同一段音频。先尝试接续合并，合并不了再按重复段丢弃。
-                    let merged = accepted
-                        .iter_mut()
-                        .rev()
-                        .take(OVERLAP_MERGE_SCAN)
-                        .any(|previous| merge_overlap_continuation(previous, &segment));
-                    if merged {
-                        continue;
-                    }
-                    let duplicate =
-                        accepted
-                            .last()
-                            .is_some_and(|previous: &crate::whisper::WhisperSegment| {
-                                is_overlap_duplicate(previous, &segment)
-                            });
-                    if !duplicate {
-                        accepted.push(segment);
-                    }
-                }
+            control.mark_progress();
+            let status = if chunk_segments.is_empty() { "empty" } else { "completed" };
+            let result_json = serde_json::to_string(&chunk_segments)
+                .map_err(|error| crate::error::AppError::Import(error.to_string()))?;
+            let saved = repository.save_transcription_chunk(
+                &job.id,
+                &owner_token,
+                crate::db::repository::ChunkCheckpoint {
+                    chunk_index: index,
+                    sample_start: chunk.sample_start,
+                    sample_end: chunk.sample_end,
+                    accept_start_ms: chunk.accept_start_ms,
+                    accept_end_ms: chunk.accept_end_ms,
+                    status: status.into(),
+                    attempt_count: stored_by_index
+                        .get(&index)
+                        .map(|chunk| chunk.attempt_count + 1)
+                        .unwrap_or(1),
+                    result_json: Some(result_json),
+                    error_code: None,
+                    error_detail: None,
+                    decode_ms: Some(decode_started.elapsed().as_millis() as i64),
+                },
+            )?;
+            if !saved {
+                return Err(crate::error::AppError::Cancelled(
+                    "转写任务已由其他实例接管".into(),
+                ));
             }
-            prompt = accepted
-                .iter()
-                .rev()
-                .flat_map(|segment| segment.text.chars().rev())
-                .take(80)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect();
+            merge_whisper_chunk(&mut accepted, chunk_segments, chunk);
+            repository.update_job_progress(
+                &job.id,
+                "transcribing",
+                index as i64 + 1,
+                chunks.len() as i64,
+            )?;
+            if let Some(app) = progress_app {
+                emit_processing_progress(app, record_id);
+            }
+        }
+        if control.should_abort() {
+            return Err(crate::error::AppError::Cancelled("转写已暂停".into()));
         }
         normalize_segment_timestamps(&mut accepted);
         repository.update_job_progress(
@@ -2151,7 +2985,7 @@ fn run_transcription_with_engine(
             chunks.len() as i64,
             chunks.len() as i64,
         )?;
-        let inputs = accepted
+        let mut inputs = accepted
             .into_iter()
             .map(|segment| TranscriptSegmentInput {
                 start_ms: segment.start_ms,
@@ -2160,14 +2994,35 @@ fn run_transcription_with_engine(
                 original_text: segment.text,
             })
             .collect::<Vec<_>>();
+        if sensevoice_dir.is_some() {
+            let variants = repository.list_all_term_variants().unwrap_or_default();
+            let mut corrections = 0_usize;
+            for segment in &mut inputs {
+                for (term, variant) in &variants {
+                    if segment.original_text.contains(variant) {
+                        segment.original_text = segment.original_text.replace(variant, term);
+                        corrections += 1;
+                    }
+                }
+            }
+            if corrections > 0 {
+                crate::asr::log::log_event(
+                    record_id,
+                    &job.id,
+                    "term_variants_applied",
+                    serde_json::json!({ "corrections": corrections }),
+                );
+            }
+        }
         if inputs.is_empty() {
-            return Err(crate::error::AppError::Import(
-                "Whisper 没有生成可用片段".to_owned(),
-            ));
+            if !repository.complete_transcription_without_speech(&job.id, &owner_token)? {
+                return Err(crate::error::AppError::Cancelled(
+                    "转写任务已由其他实例接管".into(),
+                ));
+            }
+            return Err(crate::error::AppError::NoSpeech);
         }
         repository.update_job_progress(&job.id, "normalizing", 1, 1)?;
-        // 质量闸门：退化输出不落库。失败路径会保留此前的转写版本并把记录
-        // 状态回到 completed——最坏结果是显式失败，而不是静默的数据损坏。
         let degeneration = crate::degeneration::assess_transcript_degeneration(
             &inputs
                 .iter()
@@ -2175,27 +3030,38 @@ fn run_transcription_with_engine(
                 .collect::<Vec<_>>(),
             language,
         );
-        if degeneration.degenerate {
+        if degeneration.reasons.iter().any(|reason| reason.contains("语言")) {
             return Err(crate::error::AppError::Import(format!(
-                "转写质量异常（{}），已保留此前的转写版本。如反复出现，请在设置里更换转写模型或切换语言后重试。",
+                "转写语言与设置不一致（{}），请切换语言后重试。",
                 degeneration.reasons.join("；")
             )));
         }
-        let model = adapter.model_name();
-        let metadata_json = serde_json::to_string(&metadata)
+        let mut preprocessing_value: serde_json::Value = serde_json::from_str(&metadata_json)
             .map_err(|error| crate::error::AppError::Import(format!("预处理信息无效：{error}")))?;
+        if degeneration.degenerate {
+            preprocessing_value["quality_warning"] = serde_json::json!(
+                degeneration.reasons.join("；")
+            );
+            metadata_json = serde_json::to_string(&preprocessing_value)
+                .map_err(|error| crate::error::AppError::Import(error.to_string()))?;
+        }
         repository.update_job_progress(&job.id, "saving", 1, 1)?;
-        repository.save_transcript_with_metadata(
-            record_id,
-            "whisper.cpp",
-            &model,
-            language,
-            "enhanced-v2",
+        if !repository.update_transcription_run_preprocessing(
+            &job.id,
+            &owner_token,
             &metadata_json,
-            &inputs,
-        )?;
-        repository.update_job_status(&job.id, "completed", None)?;
-        repository.update_record_status(record_id, "completed")?;
+        )? {
+            return Err(crate::error::AppError::Cancelled(
+                "转写任务已由其他实例接管".into(),
+            ));
+        }
+        repository.publish_transcription_run(&job.id, &owner_token, &inputs)?;
+        crate::asr::log::log_event(
+            record_id,
+            &job.id,
+            "transcription_completed",
+            serde_json::json!({ "segments": inputs.len() }),
+        );
         if let Some(app) = progress_app {
             emit_processing_progress(app, record_id);
             spawn_incremental_index(
@@ -2208,6 +3074,35 @@ fn run_transcription_with_engine(
     })();
     let _ = std::fs::remove_file(&preprocessed);
     if let Err(error) = result {
+        crate::asr::log::log_event(
+            record_id,
+            &job.id,
+            "transcription_failed",
+            serde_json::json!({ "error": error.to_string() }),
+        );
+        if matches!(error, crate::error::AppError::Cancelled(_)) {
+            if let Ok(current) = repository.get_job(&job.id) {
+                if !matches!(current.status.as_str(), "paused" | "cancelled" | "completed") {
+                    let _ = repository.update_job_status(&job.id, "paused", Some(&error.to_string()));
+                    let fallback_status = if repository.latest_transcript_version(record_id).is_ok() {
+                        "completed"
+                    } else {
+                        "paused"
+                    };
+                    let _ = repository.update_record_status(record_id, fallback_status);
+                }
+            }
+            if let Some(app) = progress_app {
+                emit_processing_progress(app, record_id);
+            }
+            return Err(error);
+        }
+        if matches!(error, crate::error::AppError::NoSpeech) {
+            if let Some(app) = progress_app {
+                emit_processing_progress(app, record_id);
+            }
+            return Err(error);
+        }
         let message = error.to_string();
         let _ = repository.update_job_status(&job.id, "failed", Some(&message));
         let fallback_status = if repository.latest_transcript_version(record_id).is_ok() {
@@ -2393,7 +3288,11 @@ fn mark_processing_failed(
     if let Some(job) = job {
         let _ = repository.update_job_status(&job.id, "failed", Some(error));
     }
-    let _ = repository.update_record_status(record_id, "failed");
+    if job_type == "analyze" && repository.latest_transcript_version(record_id).is_ok() {
+        let _ = repository.update_record_status(record_id, "completed");
+    } else {
+        let _ = repository.update_record_status(record_id, "failed");
+    }
 }
 
 fn mark_knowledge_index_failed(
@@ -2694,7 +3593,12 @@ fn run_analysis(
     if let Err(error) = result {
         let message = error.to_string();
         let _ = repository.update_job_status(&job.id, "failed", Some(&message));
-        let _ = repository.update_record_status(record_id, "failed");
+        // 分析失败只影响分析任务；逐字稿已经完成时，记录不能退回“转写失败”。
+        let transcript_ready = repository.latest_transcript_version(record_id).is_ok();
+        let _ = repository.update_record_status(
+            record_id,
+            if transcript_ready { "completed" } else { "failed" },
+        );
         if let Some(app) = progress_app {
             emit_processing_progress(app, record_id);
         }
@@ -4539,8 +5443,9 @@ pub fn get_transcription_engine_status(
     let engine = repository
         .setting_value("transcription_engine")
         .map_err(|error| error.to_frontend())?
-        .unwrap_or_else(|| "embedded".to_owned());
+        .unwrap_or_else(|| "auto".to_owned());
     let whisperx = crate::whisper::whisperx_path();
+    let sensevoice = crate::sensevoice::model_dir(state.library.root());
     Ok(TranscriptionEngineStatus {
         engine,
         whisperx_available: whisperx.is_some(),
@@ -4548,12 +5453,17 @@ pub fn get_transcription_engine_status(
         hf_token_set: crate::memory::get_hf_token()
             .map_err(|error| error.to_frontend())?
             .is_some(),
+        sensevoice_available: sensevoice.is_some(),
+        sensevoice_model_path: sensevoice.map(|path| path.to_string_lossy().to_string()),
     })
 }
 
 #[tauri::command]
 pub fn set_transcription_engine(state: State<AppState>, engine: String) -> Result<(), String> {
-    if !matches!(engine.as_str(), "embedded" | "whisperx") {
+    if !matches!(
+        engine.as_str(),
+        "embedded" | "whisperx" | "sensevoice" | "auto"
+    ) {
         return Err("转写引擎无效".to_owned());
     }
     state
@@ -4613,6 +5523,23 @@ mod tests {
     use std::time::Duration;
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn model_download_url_rejects_local_and_private_targets() {
+        assert!(validate_model_download_url("https://huggingface.co/model.bin").is_ok()
+            || validate_model_download_url("https://1.1.1.1/model.bin").is_ok());
+        for bad in [
+            "file:///tmp/model.bin",
+            "http://localhost/model.bin",
+            "http://127.0.0.1/model.bin",
+            "https://10.0.0.5/model.bin",
+            "https://192.168.1.2/model.bin",
+            "https://[::1]/model.bin",
+            "http://user:pass@example.com/model.bin",
+        ] {
+            assert!(validate_model_download_url(bad).is_err(), "{bad} 应被拒绝");
+        }
+    }
 
     fn scratch_library(name: &str) -> ManagedLibrary {
         let root = std::env::temp_dir()
@@ -5355,6 +6282,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(library.root());
     }
 
+    /// 已经有一个有效选择时，下载完成只增加「已下载」，不能抢走当前启用。
+    #[test]
+    fn downloading_does_not_steal_an_existing_whisper_selection() {
+        let library = scratch_library("register-keep");
+        let models_dir = library.root().join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let existing = models_dir.join("ggml-small.bin");
+        std::fs::write(&existing, b"lmgg").unwrap();
+        let repository = library.repository();
+        let mut settings = repository.knowledge_settings().unwrap();
+        settings.whisper_model_path = existing.to_string_lossy().to_string();
+        repository.update_knowledge_settings(&settings).unwrap();
+
+        let downloaded = models_dir.join(crate::whisper::recommended_model_file());
+        std::fs::write(&downloaded, b"lmgg").unwrap();
+        register_downloaded_whisper_model(&library, &models_dir).unwrap();
+
+        assert_eq!(
+            library
+                .repository()
+                .knowledge_settings()
+                .unwrap()
+                .whisper_model_path,
+            existing.to_string_lossy()
+        );
+        let _ = std::fs::remove_dir_all(library.root());
+    }
+
     /// 模型文件不在时不许谎报成功，否则用户以为装好了却用不了。
     #[test]
     fn registering_a_missing_model_fails_loudly() {
@@ -5615,9 +6570,8 @@ mod tests {
     }
 
     #[test]
-    fn transcription_engine_switch_is_controllable_and_defaults_to_embedded() {
-        // 块6：实验开关的契约——默认 embedded（关）、set/get 往返一致。
-        // 非法值的拒绝在命令层，走 repository 直读时以默认值兜底。
+    fn transcription_engine_switch_is_controllable_and_defaults_to_auto() {
+        // 未显式设置时命令层回退 auto：中文有 SenseVoice 就用，否则 Whisper。
         let library = scratch_library("engine_switch");
         let repository = library.repository();
         assert_eq!(
@@ -5626,7 +6580,7 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             None,
-            "未设置时命令层回退 embedded（默认关）"
+            "未设置时命令层回退 auto"
         );
         repository
             .set_setting_value("transcription_engine", "whisperx")

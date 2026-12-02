@@ -1,6 +1,6 @@
 [package]
 name = "echo-memory"
-version = "1.3.0"
+version = "1.6.0"
 description = "回声记忆 - 面向 AI Agent 的本地优先个人记忆操作系统"
 authors = ["Echo Memory contributors"]
 license = "Apache-2.0"
@@ -60,6 +60,8 @@ zip = { version = "2.4", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 whisper-rs = { version = "0.13.2", features = ["metal"] }
+# 第二本机中文引擎：SenseVoice + Silero VAD，静态链接进主程序，不引入 Python sidecar。
+sherpa-onnx = { version = "2.0.3", default-features = true }
 
 # 磁盘空间预检（statfs）；libc 本就在 tauri 的依赖闭包里，这里只是直接引用。
 [target.'cfg(unix)'.dependencies]

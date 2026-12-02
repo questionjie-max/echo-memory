@@ -78,6 +78,9 @@ export function localAiStatusFixture(overrides: Partial<LocalAiStatus> = {}): Lo
       whisperModelPath: "",
       analysisModel: "qwen2.5:7b",
       embeddingModel: "qwen3-embedding:0.6b",
+      minutesMode: "follow",
+      minutesModel: "",
+      minutesExternalModel: "",
     },
     ...overrides,
   };
@@ -353,7 +356,7 @@ export function providerCatalogFixture(): ProviderCatalog {
 }
 
 export function engineStatusFixture(overrides: Partial<TranscriptionEngineStatus> = {}): TranscriptionEngineStatus {
-  return { engine: "embedded", whisperxAvailable: false, whisperxPath: null, hfTokenSet: false, ...overrides };
+  return { engine: "embedded", whisperxAvailable: false, whisperxPath: null, hfTokenSet: false, sensevoiceAvailable: false, sensevoiceModelPath: null, ...overrides };
 }
 
 export function downloadProgressFixture(overrides: Partial<ModelDownloadProgress> = {}): ModelDownloadProgress {

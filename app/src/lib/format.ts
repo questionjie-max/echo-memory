@@ -13,9 +13,15 @@ export function formatMinutesSeconds(ms: number, round = false): string {
   return `${Math.floor(totalSeconds / 60)}:${String(totalSeconds % 60).padStart(2, "0")}`;
 }
 
-/** 记录是否处于本机处理中（准备/转写/分析），用于轮询与状态徽标。 */
+/** 记录是否处于本机处理中（准备/转写/分析/等待重试/取消中），用于轮询与状态徽标。 */
 export function isProcessingStatus(status: RecordStatus): boolean {
-  return status === "preparing" || status === "transcribing" || status === "analyzing";
+  return (
+    status === "preparing" ||
+    status === "transcribing" ||
+    status === "analyzing" ||
+    status === "waiting_retry" ||
+    status === "cancelling"
+  );
 }
 
 /** 体量文案（与后端 human_bytes 同口径），用于磁盘空间提醒。 */

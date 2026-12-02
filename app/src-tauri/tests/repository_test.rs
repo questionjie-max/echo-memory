@@ -1039,11 +1039,12 @@ fn processing_job_lifecycle() {
     // next_queued 应取到该任务
     assert_eq!(repo.next_queued_job().unwrap().unwrap().id, job.id);
 
-    // 进入处理态 -> attempt_count 自增
+    // 状态迁移不计数；真正开始一次 run 才 +1。
     let running = repo
         .update_job_status(&job.id, "transcribing", None)
         .unwrap();
-    assert_eq!(running.attempt_count, 1);
+    assert_eq!(running.attempt_count, 0);
+    assert_eq!(repo.begin_job_run(&job.id).unwrap().attempt_count, 1);
 
     // 失败记录 last_error
     let failed = repo
@@ -2132,9 +2133,10 @@ fn memory_feedback_batch_writes_atomically_and_validates_entries() {
         .is_empty());
 }
 
-/// 启动恢复候选：只有「应用退出中断」文案的转写任务入选，且受尝试次数上限约束。
+/// 启动恢复候选：只有「应用退出中断」文案的转写任务入选。
+/// attempt_count 不再作为恢复预算，长录音不会因为状态迁移次数被永久排除。
 #[test]
-fn interrupted_transcriptions_are_listed_until_attempt_limit() {
+fn interrupted_transcriptions_ignore_legacy_attempt_count() {
     use echo_memory_lib::db::repository::INTERRUPTED_JOB_ERROR;
     let repository = LibraryRepository::new(database_path()).unwrap();
     let record = repository
@@ -2161,16 +2163,14 @@ fn interrupted_transcriptions_are_listed_until_attempt_limit() {
     assert_eq!(candidates[0].0, record.id);
     assert_eq!(candidates[0].1, job.id);
 
-    // 尝试次数达到上限后不再自动重排（preparing 每次累加 attempt_count）。
-    for _ in 0..3 {
-        repository
-            .update_job_status(&job.id, "preparing", None)
-            .unwrap();
-        repository
-            .update_job_status(&job.id, "failed", Some(INTERRUPTED_JOB_ERROR))
-            .unwrap();
+    // 即使 legacy attempt_count 很高，中断任务仍可恢复；块级重试预算另行控制。
+    for _ in 0..6 {
+        repository.begin_job_run(&job.id).unwrap();
     }
-    assert!(repository.interrupted_transcriptions().unwrap().is_empty());
+    repository
+        .update_job_status(&job.id, "failed", Some(INTERRUPTED_JOB_ERROR))
+        .unwrap();
+    assert_eq!(repository.interrupted_transcriptions().unwrap().len(), 1);
 }
 
 /// 单条记录「补充信息」随分析版本落库并在 latest_analysis 完整回读；

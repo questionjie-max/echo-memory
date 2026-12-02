@@ -1,7 +1,8 @@
 use crate::error::{AppError, AppResult};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const SAMPLE_RATE: usize = 16_000;
 const ENHANCED_FILTERS: &str = "highpass=f=80,lowpass=f=7600,loudnorm=I=-16:LRA=7:TP=-1.5";
@@ -56,9 +57,38 @@ pub fn preprocessor_status() -> AudioPreprocessorStatus {
     }
 }
 
+fn run_preprocessor(command: &mut Command) -> AppResult<()> {
+    let mut child = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| AppError::Import(format!("无法启动音频预处理：{error}")))?;
+    let started = Instant::now();
+    let timeout = Duration::from_secs(15 * 60);
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|error| AppError::Import(format!("等待音频预处理失败：{error}")))?
+        {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(AppError::Import("音频预处理失败".into()))
+            };
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AppError::Import("音频预处理超时（15 分钟）".into()));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 pub fn preprocess(input: &Path, output: &Path) -> AppResult<PreprocessingMetadata> {
     if let Some(ffmpeg) = find_ffmpeg() {
-        let result = Command::new(ffmpeg)
+        let mut command = Command::new(ffmpeg);
+        command
             .args(["-hide_banner", "-nostdin", "-y", "-i"])
             .arg(input)
             .args([
@@ -74,10 +104,8 @@ pub fn preprocess(input: &Path, output: &Path) -> AppResult<PreprocessingMetadat
                 "-af",
                 ENHANCED_FILTERS,
             ])
-            .arg(output)
-            .output()
-            .map_err(|error| AppError::Import(format!("无法启动增强音频预处理：{error}")))?;
-        if result.status.success() {
+            .arg(output);
+        if run_preprocessor(&mut command).is_ok() {
             return Ok(PreprocessingMetadata {
                 engine: "ffmpeg-enhanced".to_owned(),
                 enhanced: true,
@@ -92,13 +120,12 @@ pub fn preprocess(input: &Path, output: &Path) -> AppResult<PreprocessingMetadat
         }
         let _ = std::fs::remove_file(output);
     }
-    let result = Command::new("/usr/bin/afconvert")
+    let mut command = Command::new("/usr/bin/afconvert");
+    command
         .args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"])
         .arg(input)
-        .arg(output)
-        .output()
-        .map_err(|error| AppError::Import(format!("无法启动系统音频预处理：{error}")))?;
-    if !result.status.success() {
+        .arg(output);
+    if run_preprocessor(&mut command).is_err() {
         let _ = std::fs::remove_file(output);
         return Err(AppError::Import(
             "增强与系统兼容预处理均失败，原始音频仍已保留".to_owned(),
@@ -128,6 +155,15 @@ pub fn read_normalized_wav(path: &Path) -> AppResult<Vec<f32>> {
                 .map_err(|error| AppError::Import(format!("音频样本无效：{error}")))
         })
         .collect()
+}
+
+pub fn is_near_silent(samples: &[f32]) -> bool {
+    if samples.is_empty() {
+        return true;
+    }
+    let sum_squares: f32 = samples.iter().map(|sample| sample * sample).sum();
+    let rms = (sum_squares / samples.len() as f32).sqrt();
+    rms <= 0.005
 }
 
 pub fn plan_chunks(samples: &[f32]) -> Vec<AudioChunk> {
@@ -450,6 +486,14 @@ mod tests {
     fn short_audio_uses_one_chunk() {
         let chunks = plan_chunks(&vec![0.0; 80 * SAMPLE_RATE]);
         assert_eq!(chunks.len(), 1);
+    }
+
+    #[test]
+    fn near_silent_detects_flat_and_quiet_audio() {
+        assert!(is_near_silent(&[]));
+        assert!(is_near_silent(&vec![0.0_f32; 16_000]));
+        assert!(is_near_silent(&vec![0.001_f32; 16_000]));
+        assert!(!is_near_silent(&vec![0.05_f32; 16_000]));
     }
 
     #[test]

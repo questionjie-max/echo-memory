@@ -37,6 +37,7 @@ import type {
   ProviderCatalog,
   StorageReport,
   TemplateSection,
+  TranscriptionEngineId,
   TranscriptionEngineStatus,
 } from "../shared/types";
 import {
@@ -292,12 +293,32 @@ export default function SettingsPanel({ open: visible, onClose, onOpenKnowledge 
     await refresh();
   }
 
-  async function switchEngine(next: "embedded" | "whisperx") {
+  async function switchEngine(next: TranscriptionEngineId) {
     await report(
       () => setTranscriptionEngine(next).then(getTranscriptionEngineStatus),
       "已切换引擎",
       setEngineStatus,
     );
+  }
+
+  async function selectWhisperModel(path: string) {
+    await report(
+      async () => {
+        const previous = settingsRef.current;
+        if (!previous) return getTranscriptionEngineStatus();
+        const saved = await updateKnowledgeSettings({
+          ...previous,
+          whisperModelPath: path,
+        });
+        settingsRef.current = saved;
+        setStatus((current) => (current ? { ...current, settings: saved } : current));
+        await setTranscriptionEngine("embedded");
+        return getTranscriptionEngineStatus();
+      },
+      "已切换 Whisper 模型",
+      setEngineStatus,
+    );
+    await refresh();
   }
 
   async function saveHfToken(token: string) {
@@ -657,6 +678,7 @@ export default function SettingsPanel({ open: visible, onClose, onOpenKnowledge 
               onStartDownload={(kind, model) => void start(kind, model)}
               onCancelDownload={(model) => void cancel(model)}
               onSwitchEngine={(next) => void switchEngine(next)}
+              onSelectWhisperModel={(path) => void selectWhisperModel(path)}
               onSaveHfToken={(token) => void saveHfToken(token)}
               onClearHfToken={() => void removeHfToken()}
               onChooseWhisperFile={() => void chooseWhisperModel()}

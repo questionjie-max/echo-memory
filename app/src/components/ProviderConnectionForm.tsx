@@ -813,7 +813,7 @@ export default function ProviderConnectionForm({
             />
             <span>
               {target === "analysis"
-                ? `我已了解：启用后会把逐字稿全文和现有结构化分析发送给 ${provider.label}。`
+                ? `我已了解：启用后会把逐字稿全文（用于分析与纪要）和现有结构化分析发送给 ${provider.label}。`
                 : `我已了解：转写时会把原始音频上传给 ${provider.label}。`}
             </span>
           </label>

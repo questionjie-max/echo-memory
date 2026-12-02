@@ -11,7 +11,7 @@
 
 use crate::error::{AppError, AppResult};
 use crate::library::ManagedLibrary;
-use crate::types::TranscriptSegment;
+use crate::types::{ExternalAiSettings, KnowledgeSettings, TranscriptSegment};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -545,30 +545,103 @@ enum MinutesGeneratorKind {
     External(crate::memory::OpenAiCompatibleClient),
 }
 
+/// 纪要实际走哪条路。抽成纯函数，便于在不碰网络/Ollama 的情况下测三种模式。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MinutesRoute {
+    Local(String),
+    External(String),
+}
+
+fn resolve_minutes_route(
+    knowledge: &KnowledgeSettings,
+    external: &ExternalAiSettings,
+    has_api_key: bool,
+) -> AppResult<MinutesRoute> {
+    let external_ready = has_api_key
+        && external.privacy_consent_at.is_some()
+        && !external.analysis_provider.trim().is_empty()
+        && external.analysis_provider != "none"
+        && !external.base_url.trim().is_empty()
+        && !external.model.trim().is_empty();
+    let external_model = if knowledge.minutes_external_model.trim().is_empty() {
+        external.model.clone()
+    } else {
+        knowledge.minutes_external_model.trim().to_owned()
+    };
+    let local_model = if knowledge.minutes_model.trim().is_empty() {
+        knowledge.analysis_model.clone()
+    } else {
+        knowledge.minutes_model.trim().to_owned()
+    };
+
+    match knowledge.minutes_mode.as_str() {
+        "local" => Ok(MinutesRoute::Local(local_model)),
+        "external" => {
+            if !external_ready {
+                return Err(AppError::Invalid(
+                    "纪要选择了第三方，但云端账号还没有配置完整".to_owned(),
+                ));
+            }
+            Ok(MinutesRoute::External(external_model))
+        }
+        // follow：分析走云端就跟着走云端，否则用本机分析模型。
+        _ => {
+            if external.enabled && external.privacy_consent_at.is_some() {
+                if !has_api_key {
+                    return Err(AppError::Invalid(
+                        "请先配置第三方文本理解 API Key".to_owned(),
+                    ));
+                }
+                Ok(MinutesRoute::External(external.model.clone()))
+            } else {
+                Ok(MinutesRoute::Local(knowledge.analysis_model.clone()))
+            }
+        }
+    }
+}
+
 impl MinutesGenerator {
     pub fn detect(library: &ManagedLibrary) -> AppResult<Self> {
         let repository = library.repository();
-        let ext_settings = repository.external_ai_settings(false, false)?;
-        if ext_settings.enabled && ext_settings.privacy_consent_at.is_some() {
-            let settings = crate::external_ai_gate::require_external_ai_consent(library)?;
-            let api_key = crate::external_ai_gate::get_api_key()?.ok_or_else(|| {
-                AppError::Invalid("请先配置第三方文本理解 API Key".to_owned())
-            })?;
-            let model = settings.model.clone();
-            return Ok(Self {
-                inner: MinutesGeneratorKind::External(crate::memory::OpenAiCompatibleClient::new(
-                    &settings.base_url,
-                    &settings.model,
-                    &api_key,
+        let knowledge = repository.knowledge_settings()?;
+        let mut ext_settings = repository.external_ai_settings(false, false)?;
+        // 只有确实要走云端时才读钥匙串；纯本机纪要不该被 Keychain 拖下水。
+        let needs_key = knowledge.minutes_mode == "external"
+            || (knowledge.minutes_mode != "local"
+                && ext_settings.enabled
+                && ext_settings.privacy_consent_at.is_some());
+        let api_key = if needs_key {
+            crate::external_ai_gate::get_api_key()?
+        } else {
+            None
+        };
+        if needs_key {
+            ext_settings = repository.external_ai_settings(api_key.is_some(), false)?;
+        }
+        match resolve_minutes_route(&knowledge, &ext_settings, api_key.is_some())? {
+            MinutesRoute::External(model) => {
+                let settings = crate::external_ai_gate::require_external_ai_consent(library)?;
+                let api_key = api_key.ok_or_else(|| {
+                    AppError::Invalid("请先配置第三方文本理解 API Key".to_owned())
+                })?;
+                Ok(Self {
+                    inner: MinutesGeneratorKind::External(
+                        crate::memory::OpenAiCompatibleClient::new(
+                            &settings.base_url,
+                            &model,
+                            &api_key,
+                        )?,
+                    ),
+                    model,
+                })
+            }
+            MinutesRoute::Local(model) => Ok(Self {
+                inner: MinutesGeneratorKind::Ollama(crate::analysis::OllamaAdapter::detect(
+                    &model,
                 )?),
                 model,
-            });
+            }),
         }
-        let model = repository.knowledge_settings()?.analysis_model;
-        Ok(Self {
-            inner: MinutesGeneratorKind::Ollama(crate::analysis::OllamaAdapter::detect(&model)?),
-            model,
-        })
     }
 
     pub fn model_name(&self) -> &str {
@@ -1273,6 +1346,103 @@ mod tests {
             .unwrap();
         assert!(repository.list_confirmed_minutes_items(100).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn knowledge_fixture() -> KnowledgeSettings {
+        KnowledgeSettings {
+            transcription_language: "zh".to_owned(),
+            whisper_model_path: String::new(),
+            analysis_model: "qwen2.5:7b".to_owned(),
+            embedding_model: "qwen3-embedding:0.6b".to_owned(),
+            minutes_mode: "follow".to_owned(),
+            minutes_model: String::new(),
+            minutes_external_model: String::new(),
+        }
+    }
+
+    fn external_fixture() -> ExternalAiSettings {
+        ExternalAiSettings {
+            transcription_mode: "local".to_owned(),
+            enabled: false,
+            analysis_provider: "openai".to_owned(),
+            base_url: "https://api.openai.com/v1".to_owned(),
+            model: "gpt-4.1-mini".to_owned(),
+            has_api_key: true,
+            privacy_consent_at: Some("2026-12-01T00:00:00Z".to_owned()),
+            transcription_provider: "none".to_owned(),
+            transcription_base_url: String::new(),
+            transcription_model: String::new(),
+            transcription_has_api_key: false,
+            audio_upload_consent_at: None,
+        }
+    }
+
+    #[test]
+    fn minutes_route_follows_analysis_by_default() {
+        let knowledge = knowledge_fixture();
+        let external = external_fixture();
+        assert_eq!(
+            resolve_minutes_route(&knowledge, &external, true).unwrap(),
+            MinutesRoute::Local("qwen2.5:7b".to_owned())
+        );
+
+        let mut external = external_fixture();
+        external.enabled = true;
+        assert_eq!(
+            resolve_minutes_route(&knowledge, &external, true).unwrap(),
+            MinutesRoute::External("gpt-4.1-mini".to_owned())
+        );
+    }
+
+    #[test]
+    fn minutes_route_local_uses_override_or_analysis_model() {
+        let mut knowledge = knowledge_fixture();
+        knowledge.minutes_mode = "local".to_owned();
+        assert_eq!(
+            resolve_minutes_route(&knowledge, &external_fixture(), true).unwrap(),
+            MinutesRoute::Local("qwen2.5:7b".to_owned())
+        );
+        knowledge.minutes_model = "qwen3.5:4b".to_owned();
+        assert_eq!(
+            resolve_minutes_route(&knowledge, &external_fixture(), true).unwrap(),
+            MinutesRoute::Local("qwen3.5:4b".to_owned())
+        );
+    }
+
+    #[test]
+    fn minutes_route_external_shares_account_without_analysis_enabled() {
+        let mut knowledge = knowledge_fixture();
+        knowledge.minutes_mode = "external".to_owned();
+        knowledge.minutes_external_model = "gpt-4o-mini".to_owned();
+        let external = external_fixture(); // enabled=false，但账号与同意已存在
+        assert_eq!(
+            resolve_minutes_route(&knowledge, &external, true).unwrap(),
+            MinutesRoute::External("gpt-4o-mini".to_owned())
+        );
+        // 空模型名回退到分析模型。
+        knowledge.minutes_external_model.clear();
+        assert_eq!(
+            resolve_minutes_route(&knowledge, &external, true).unwrap(),
+            MinutesRoute::External("gpt-4.1-mini".to_owned())
+        );
+    }
+
+    #[test]
+    fn minutes_route_external_without_account_fails_closed() {
+        let mut knowledge = knowledge_fixture();
+        knowledge.minutes_mode = "external".to_owned();
+        let mut external = external_fixture();
+        external.privacy_consent_at = None;
+        assert!(resolve_minutes_route(&knowledge, &external, true).is_err());
+        assert!(resolve_minutes_route(&knowledge, &external_fixture(), false).is_err());
+    }
+
+    #[test]
+    fn minutes_route_follow_external_without_key_fails() {
+        let knowledge = knowledge_fixture();
+        let mut external = external_fixture();
+        external.enabled = true;
+        assert!(resolve_minutes_route(&knowledge, &external, false).is_err());
     }
 
     #[test]

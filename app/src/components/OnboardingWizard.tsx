@@ -214,8 +214,8 @@ export default function OnboardingWizard({ onFinished }: Props) {
             <Stack>
               <h3>选择转写模型</h3>
               <p className="em-hint">
-                转写完全在本机运行，录音不出这台机器。推荐 large-v3-turbo：中文准确率更好，
-                下载支持断点续传。下载完成后会自动设为当前模型。
+                转写完全在本机运行，录音不出这台机器。中文会议/课程可在设置里下载更快的 SenseVoice；
+                这里也可以先装 Whisper 作为多语言兜底。下载支持断点续传，完成后会自动设为当前模型。
               </p>
               {local ? (
                 <Card title="可用模型">

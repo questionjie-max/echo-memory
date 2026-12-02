@@ -491,11 +491,7 @@ fn run_loop(
     #[cfg(not(target_os = "macos"))]
     let data_offset: u64 = WAV_HEADER_BYTES;
 
-    // 重任务闸门：与全量转写/分析共享并发额度，防止 GPU 争抢。
-    // 拿不到就等——预览晚一点出现好过和分析任务互相拖垮。
-    #[cfg(target_os = "macos")]
-    let _permit = crate::state::heavy_job_limiter().acquire();
-
+    // 实时预览只在真正解码时占用 ASR 名额，空闲和睡眠不常驻。
     let mut committed_ms = 0_i64;
     let mut consumed_bytes = data_offset;
     // 16k f32 样本缓冲：只保留 base_ms 之后的内容，老前缀定期裁剪。
@@ -607,6 +603,7 @@ fn run_loop(
             continue;
         }
         let window = &samples_16k[window_start_index..];
+        let _asr_permit = crate::state::asr_job_limiter().acquire();
         let segments = match session.transcribe_allow_empty(
             window,
             &config.language,

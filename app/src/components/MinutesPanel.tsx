@@ -79,7 +79,7 @@ export default function MinutesPanel({ recordId, onSeek }: Props) {
   function statusLine(view: MinutesView | null): string {
     switch (view?.status) {
       case "generating":
-        return "正在生成本机纪要…";
+        return "正在生成纪要…";
       case "failed":
         return `纪要生成失败：${view.error ?? "未知原因"}（录音与逐字稿不受影响，可重试）`;
       case "completed":
@@ -173,7 +173,7 @@ export default function MinutesPanel({ recordId, onSeek }: Props) {
       <div className="minutes-action">
         <div>
           <strong>{document ? "重新生成纪要" : "生成会议纪要"}</strong>
-          <p>本机提取议题、结论、待办与术语表；每条结论与待办都经逐字稿校验，可点回出处。</p>
+          <p>按当前选择的模型提取议题、结论、待办与术语表；本机模型不离开设备，云端模型会把逐字稿发给服务商。每条结论与待办都经逐字稿校验，可点回出处。</p>
         </div>
         <button
           type="button"

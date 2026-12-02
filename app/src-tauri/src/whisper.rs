@@ -3,9 +3,11 @@
 //! 模型只从本应用自己的模型目录和环境变量里找，不读其它软件的数据目录 —— 依赖别的 App
 //! 留下的模型文件，在没装那个 App 的机器上会让转写直接不可用。
 
+use crate::asr::control::TranscriptionControl;
 use crate::error::{AppError, AppResult};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// 应用内下载的推荐模型。尺寸与校验值只在这里定义一次，
 /// 前端和后端的其它位置都从这里读，避免多处字面量各自漂移。
@@ -27,7 +29,8 @@ pub fn recommended_model_partial() -> String {
     format!(".{RECOMMENDED_MODEL_STEM}.download")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WhisperSegment {
     pub start_ms: i64,
     pub end_ms: i64,
@@ -37,6 +40,33 @@ pub struct WhisperSegment {
 #[derive(Debug, Clone)]
 pub struct WhisperAdapter {
     model: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct TranscribeOptions {
+    pub beam_size: usize,
+    pub suppress_blank: bool,
+    pub control: Option<Arc<TranscriptionControl>>,
+}
+
+impl Default for TranscribeOptions {
+    fn default() -> Self {
+        Self {
+            beam_size: 5,
+            suppress_blank: true,
+            control: None,
+        }
+    }
+}
+
+impl TranscribeOptions {
+    /// 长录音默认走贪心解码；beam 5 留给短录音的高质量模式。
+    pub fn fast() -> Self {
+        Self {
+            beam_size: 1,
+            ..Self::default()
+        }
+    }
 }
 
 /// 跨音频块复用的转写会话：模型（WhisperContext）只加载一次，长录音分块转写时
@@ -57,9 +87,11 @@ impl WhisperSession {
     pub fn load(model: &Path) -> AppResult<Self> {
         use whisper_rs::{WhisperContext, WhisperContextParameters};
         silence_whisper_logs();
+        let mut context_params = WhisperContextParameters::default();
+        context_params.flash_attn = true;
         let context = WhisperContext::new_with_params(
             &model.to_string_lossy(),
-            WhisperContextParameters::default(),
+            context_params,
         )
         .map_err(|error| AppError::Import(format!("无法加载 Whisper 模型: {error}")))?;
         Ok(Self { context })
@@ -71,7 +103,24 @@ impl WhisperSession {
         language: &str,
         initial_prompt: Option<&str>,
     ) -> AppResult<Vec<WhisperSegment>> {
-        self.transcribe_inner(audio, language, initial_prompt, false)
+        self.transcribe_with_options(
+            audio,
+            language,
+            initial_prompt,
+            false,
+            TranscribeOptions::default(),
+        )
+    }
+
+    pub fn transcribe_with_options(
+        &self,
+        audio: &[f32],
+        language: &str,
+        initial_prompt: Option<&str>,
+        allow_empty: bool,
+        options: TranscribeOptions,
+    ) -> AppResult<Vec<WhisperSegment>> {
+        self.transcribe_inner(audio, language, initial_prompt, allow_empty, options)
     }
 
     /// 实时预览专用：静音/无语音的窗口返回空结果而不是错误——
@@ -82,7 +131,13 @@ impl WhisperSession {
         language: &str,
         initial_prompt: Option<&str>,
     ) -> AppResult<Vec<WhisperSegment>> {
-        self.transcribe_inner(audio, language, initial_prompt, true)
+        self.transcribe_inner(
+            audio,
+            language,
+            initial_prompt,
+            true,
+            TranscribeOptions::default(),
+        )
     }
 
     fn transcribe_inner(
@@ -91,6 +146,7 @@ impl WhisperSession {
         language: &str,
         initial_prompt: Option<&str>,
         allow_empty: bool,
+        options: TranscribeOptions,
     ) -> AppResult<Vec<WhisperSegment>> {
         use whisper_rs::{FullParams, SamplingStrategy};
         let mut state = self
@@ -99,22 +155,42 @@ impl WhisperSession {
             .map_err(|error| AppError::Import(format!("无法创建 Whisper 状态: {error}")))?;
         // 每块独立解码：跨块上下文只由调用方显式传入的 initial_prompt 提供，
         // 不依赖 whisper.cpp 内部的 prompt_past 延续。
-        let mut params = FullParams::new(SamplingStrategy::BeamSearch {
-            beam_size: 5,
-            patience: 1.0,
-        });
+        let mut params = if options.beam_size > 1 {
+            FullParams::new(SamplingStrategy::BeamSearch {
+                beam_size: options.beam_size as i32,
+                patience: 1.0,
+            })
+        } else {
+            FullParams::new(SamplingStrategy::Greedy { best_of: 1 })
+        };
         params.set_no_context(true);
+        params.set_suppress_blank(options.suppress_blank);
         params.set_language((language != "auto").then_some(language));
         if let Some(prompt) = initial_prompt.filter(|prompt| !prompt.trim().is_empty()) {
             params.set_initial_prompt(prompt);
+        }
+        if let Some(control) = options.control.as_ref() {
+            unsafe {
+                params.set_abort_callback(Some(abort_from_control));
+                params.set_abort_callback_user_data(
+                    Arc::as_ptr(control) as *mut std::ffi::c_void,
+                );
+            }
         }
         params.set_print_progress(false);
         params.set_print_realtime(false);
         params.set_print_special(false);
         params.set_print_timestamps(false);
-        state
-            .full(params, audio)
-            .map_err(|error| AppError::Import(format!("Whisper 转写失败: {error}")))?;
+        if let Err(error) = state.full(params, audio) {
+            if options
+                .control
+                .as_ref()
+                .is_some_and(|control| control.should_abort())
+            {
+                return Err(AppError::Cancelled("Whisper 解码已取消或超时".into()));
+            }
+            return Err(AppError::Import(format!("Whisper 转写失败: {error}")));
+        }
         let count = state
             .full_n_segments()
             .map_err(|error| AppError::Import(format!("无法读取 Whisper 片段: {error}")))?;
@@ -145,6 +221,11 @@ impl WhisperSession {
         }
         Ok(segments)
     }
+}
+
+unsafe extern "C" fn abort_from_control(user_data: *mut std::ffi::c_void) -> bool {
+    let control = &*(user_data as *const TranscriptionControl);
+    control.should_abort()
 }
 
 /// 模型目录里的有效模型文件：`.bin` 结尾，且不是下载中的临时文件。

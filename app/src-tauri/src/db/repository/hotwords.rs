@@ -95,6 +95,16 @@ impl LibraryRepository {
         Ok(())
     }
 
+    pub fn list_all_term_variants(&self) -> AppResult<Vec<(String, String)>> {
+        let connection = self.connect()?;
+        let mut statement =
+            connection.prepare("SELECT term, variant FROM term_variants ORDER BY created_at")?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, rusqlite::Error>>()?;
+        Ok(rows)
+    }
+
     pub fn remove_term_variant(&self, variant: &str) -> AppResult<()> {
         self.connect()?
             .execute("DELETE FROM term_variants WHERE variant = ?1", params![variant])?;

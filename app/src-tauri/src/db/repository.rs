@@ -28,9 +28,11 @@ mod search;
 mod settings;
 mod speakers;
 mod transcripts;
+mod transcription_runs;
 
 /// 中断文案需要被命令层的启动恢复与集成测试引用，这里统一再导出。
 pub use processing_jobs::{INTERRUPTED_JOB_ERROR, INTERRUPTED_RESUME_MAX_ATTEMPTS};
+pub(crate) use transcription_runs::{ChunkCheckpoint, NewTranscriptionRun};
 /// 录音会话行类型被命令层用于按来源分发恢复/放弃（麦克风 vs 系统内放声）。
 pub use recording_sessions::RecordingSessionRow;
 /// 纪要条目行类型被块4 确认命令与 MCP 侧已确认记忆读取使用。
@@ -108,11 +110,15 @@ impl LibraryRepository {
     }
 
     fn validate_processing_status(status: &str) -> AppResult<()> {
-        const ALLOWED: [&str; 6] = [
+        const ALLOWED: [&str; 10] = [
             "queued",
             "preparing",
             "transcribing",
             "analyzing",
+            "waiting_retry",
+            "paused",
+            "cancelling",
+            "cancelled",
             "completed",
             "failed",
         ];

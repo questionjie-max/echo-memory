@@ -18,16 +18,21 @@ import type {
   RecordBrief,
   RelatedRecord,
   SpeakerSummary,
+  TranscriptionEngineId,
   TranscriptionEngineStatus,
+  TranscriptionPreview,
   TranscriptBlock,
   TranscriptSegment,
 } from "../shared/types";
 import {
   analyzeRecord,
+  cancelTranscription,
   exportRecord,
   createExportTicket,
   getLocalAiStatus,
   getRecord,
+  getRecordProcessingStatus,
+  getTranscriptionPreview,
   getRecordMarks,
   latestAnalysis,
   listProjects,
@@ -40,6 +45,8 @@ import {
   getTranscriptionEngineStatus,
   exportRecordToOutput,
   correctTranscript,
+  pauseTranscription,
+  resumeTranscription,
   retranscribeRecord,
   transcribeRecord,
   updateRecordKnowledgeBase,
@@ -50,8 +57,10 @@ import {
 } from "../lib/tauri";
 import { listen } from "@tauri-apps/api/event";
 import { formatMinutesSeconds as formatTime, isProcessingStatus as isProcessing } from "../lib/format";
-import { Field, List, ListRow, Segmented } from "./SettingsKit";
+import { recordStatusLabel, recordStatusTone } from "../lib/record-status";
+import { ErrorNote, Field, List, ListRow, Segmented } from "./SettingsKit";
 import { useAnalysisSetup } from "./AnalysisSetupSheet";
+import { confirmAction } from "../lib/dialogs";
 
 interface Props {
   record: RecordBrief;
@@ -145,7 +154,7 @@ export default function RecordDetail({ record, navigation, onChanged }: Props) {
     const stop = listen<{ recordId: string }>(
       "processing-progress",
       (event) => {
-        if (event.payload.recordId === currentRecord.id) void load();
+        if (event.payload.recordId === currentRecord.id) void refreshProcessingStatus();
       },
     );
     return () => {
@@ -171,6 +180,7 @@ export default function RecordDetail({ record, navigation, onChanged }: Props) {
   const [volume, setVolume] = useState(1);
   const [durationMs, setDurationMs] = useState<number | null>(null);
   const [segments, setSegments] = useState<TranscriptSegment[]>([]);
+  const [preview, setPreview] = useState<TranscriptionPreview | null>(null);
   const [blocks, setBlocks] = useState<TranscriptBlock[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [currentMs, setCurrentMs] = useState(0);
@@ -191,7 +201,7 @@ export default function RecordDetail({ record, navigation, onChanged }: Props) {
   const instructionPrefilled = useRef(false);
   const [aiStatus, setAiStatus] = useState<LocalAiStatus | null>(null);
   const [retranscribeOpen, setRetranscribeOpen] = useState(false);
-  const [retranscribeEngine, setRetranscribeEngine] = useState<"embedded" | "whisperx">("embedded");
+  const [retranscribeEngine, setRetranscribeEngine] = useState<TranscriptionEngineId>("auto");
   const [related, setRelated] = useState<RelatedRecord[]>([]);
   const [speakers, setSpeakers] = useState<SpeakerSummary[]>([]);
   const [engineStatus, setEngineStatus] = useState<TranscriptionEngineStatus | null>(null);
@@ -265,6 +275,7 @@ export default function RecordDetail({ record, navigation, onChanged }: Props) {
     if (items) {
       setBlocks(items);
       setSegments(items.flatMap((item) => item.segments));
+      if (items.length === 0 && !isDocument) void refreshPreview();
     }
     if (analysisResult.status === "fulfilled") {
       setAnalysis(stored ? parseAnalysis(stored.contentJson) : null);
@@ -295,6 +306,56 @@ export default function RecordDetail({ record, navigation, onChanged }: Props) {
       setAiStatus(localAi);
       setRetranscribeLanguage(localAi.settings.transcriptionLanguage);
       setRetranscribeModelPath(localAi.settings.whisperModelPath || localAi.whisperModelPath || "");
+    }
+  }
+
+  async function refreshProcessingStatus() {
+    try {
+      const latest = await getRecordProcessingStatus(record.id);
+      setCurrentRecord(latest);
+      if (isProcessing(latest.status)) {
+        sawProcessing.current = true;
+        rememberProgress(latest.progressCurrent, Date.now(), progressHistory.current);
+        void refreshPreview();
+        return;
+      }
+      if (latest.status === "paused" || latest.status === "cancelled") {
+        // 暂停/取消不是“处理完成”，不能弹完成通知。
+        sawProcessing.current = false;
+        progressHistory.current = [];
+        onChanged(latest);
+        void load();
+        return;
+      }
+      if (sawProcessing.current && !completionNotified.current) {
+        completionNotified.current = true;
+        const label = recordStatusLabel(latest);
+        const message = label.includes("失败")
+          ? `「${latest.title}」${label}，可重试`
+          : `「${latest.title}」处理完成`;
+        setDoneNotice(message);
+        window.setTimeout(() => {
+          setDoneNotice((current) => (current === message ? null : current));
+        }, 8_000);
+        progressHistory.current = [];
+        onChanged(latest);
+        // 只有状态真正离开处理态时才重载逐字稿/分析等重数据。
+        void load();
+      }
+    } catch {
+      // 轻量轮询失败时保留上一次状态；下一次事件/轮询会再试。
+    }
+  }
+
+  async function refreshPreview() {
+    if (isDocument || segments.length > 0) {
+      setPreview(null);
+      return;
+    }
+    try {
+      setPreview(await getTranscriptionPreview(record.id));
+    } catch {
+      // 草稿只是增强信息，读取失败不影响权威逐字稿与播放。
     }
   }
 
@@ -337,7 +398,7 @@ export default function RecordDetail({ record, navigation, onChanged }: Props) {
 
   useEffect(() => {
     if (!isProcessing(currentRecord.status)) return;
-    const timer = window.setInterval(() => void load(), 2_000);
+    const timer = window.setInterval(() => void refreshProcessingStatus(), 2_000);
     return () => window.clearInterval(timer);
   }, [record.id, currentRecord.status]);
 
@@ -387,6 +448,51 @@ export default function RecordDetail({ record, navigation, onChanged }: Props) {
       await transcribeRecord(record.id);
       setCurrentRecord((value) => ({ ...value, status: "preparing" }));
       onChanged();
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function pauseCurrentTranscription() {
+    setBusy(true);
+    setError("");
+    try {
+      await pauseTranscription(record.id);
+      await refreshProcessingStatus();
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function resumeCurrentTranscription() {
+    setBusy(true);
+    setError("");
+    completionNotified.current = false;
+    try {
+      await resumeTranscription(record.id);
+      setCurrentRecord((value) => ({ ...value, status: "preparing" }));
+      onChanged();
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function cancelCurrentTranscription() {
+    const confirmed = await confirmAction(
+      "取消本次转写？已完成的分块会保留，稍后可以从断点继续。",
+    );
+    if (!confirmed) return;
+    setBusy(true);
+    setError("");
+    try {
+      await cancelTranscription(record.id);
+      await refreshProcessingStatus();
     } catch (reason) {
       setError(String(reason));
     } finally {
@@ -823,7 +929,40 @@ export default function RecordDetail({ record, navigation, onChanged }: Props) {
             )}
           </div>
           <div className="progress-track"><span style={{ width: `${processingPercent(currentRecord)}%` }} /></div>
+          {currentRecord.activeJobType !== "analyze" && (
+            <div className="processing-actions">
+              <button type="button" className="secondary-button" disabled={busy} onClick={() => void pauseCurrentTranscription()}>
+                暂停，稍后继续
+              </button>
+              <button type="button" className="text-button" disabled={busy} onClick={() => void cancelCurrentTranscription()}>
+                取消本次
+              </button>
+            </div>
+          )}
         </div>
+      )}
+
+      {(currentRecord.status === "paused" || currentRecord.status === "cancelled") && (
+        <div className="processing-progress" role="status">
+          <div>
+            <strong>{currentRecord.status === "paused" ? "转写已暂停" : "本次转写已取消"}</strong>
+            <span>已完成的分块保存在本机，继续时只补未完成部分。</span>
+          </div>
+          <div className="processing-actions">
+            <button type="button" className="primary-button" disabled={busy} onClick={() => void resumeCurrentTranscription()}>
+              继续转写
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!isProcessing(currentRecord.status) && currentRecord.lastTranscriptionError && (
+        <ErrorNote error={{
+          what: currentRecord.hasTranscript ? "重新转写失败，已保留上一版逐字稿。" : "本地转写失败，音频仍已安全保存。",
+          cause: "可以查看技术详情确认是模型、音频还是系统资源问题。",
+          action: currentRecord.hasTranscript ? "可继续使用上一版逐字稿，或重新转写。" : "请重试；如果反复失败，请导出诊断报告。",
+          details: currentRecord.lastTranscriptionError,
+        }} />
       )}
 
       {doneNotice && <p className="inline-notice" role="status">{doneNotice}</p>}
@@ -855,9 +994,26 @@ export default function RecordDetail({ record, navigation, onChanged }: Props) {
           <MinutesPanel recordId={currentRecord.id} onSeek={(ms) => seek(ms)} />
         ) : activeTab === "transcript" ? (
           segments.length === 0 ? (
-            <div className="detail-placeholder">
-              <p>{isDocument ? "文档正文为空或解析失败，请重新导入有效文档。" : isProcessing(currentRecord.status) ? "正在本机转写，可继续使用其他功能。" : currentRecord.status === "failed" ? "本地转写失败，音频仍已安全保存。" : "尚未生成逐字稿。"}</p>
-              {!isDocument && !isProcessing(currentRecord.status) && <button type="button" className="primary-button" disabled={busy} onClick={() => void startTranscription()}>重新转写</button>}
+            <div>
+              <div className="detail-placeholder">
+                <p>{isDocument ? "文档正文为空或解析失败，请重新导入有效文档。" : isProcessing(currentRecord.status) ? "正在本机转写，可继续使用其他功能。" : currentRecord.latestTranscriptionStatus === "failed" ? "本地转写失败，音频仍已安全保存。" : currentRecord.latestTranscriptionOutcome === "no_speech" ? "未检测到人声，音频已安全保存。" : currentRecord.lastAnalysisError ? "逐字稿已保留，内容分析失败，可重新分析。" : "尚未生成逐字稿。"}</p>
+                {!isDocument && !isProcessing(currentRecord.status) && <button type="button" className="primary-button" disabled={busy} onClick={() => void startTranscription()}>重新转写</button>}
+              </div>
+              {!isDocument && preview && preview.segments.length > 0 && (
+                <div className="transcript-preview" role="status">
+                  <p className="transcript-preview-title">
+                    草稿 · 已完成 {preview.completedChunks}/{preview.totalChunks} 块，最终稿保存后可编辑和导出
+                  </p>
+                  {preview.segments.map((segment, index) => (
+                    <p key={`${segment.startMs}-${index}`}>
+                      <button type="button" className="time-button" onClick={() => seek(segment.startMs, false)}>
+                        {formatTime(segment.startMs)}
+                      </button>
+                      {segment.originalText}
+                    </p>
+                  ))}
+                </div>
+              )}
             </div>
           ) : (
             <>
@@ -891,8 +1047,8 @@ export default function RecordDetail({ record, navigation, onChanged }: Props) {
           <div className="analysis-view">
             <div className="analysis-action">
               <div>
-                <strong>{analysis ? "更新内容分析" : "本地内容分析"}</strong>
-                <p>使用本机 Qwen 生成摘要、观点、决策和待办。</p>
+                <strong>{analysis ? "更新内容分析" : "内容分析"}</strong>
+                <p>使用当前选择的分析模型生成摘要、观点、决策和待办；本机模型不离开设备。</p>
               </div>
               <div className="analysis-controls">
                 <label className="template-select">
@@ -1017,7 +1173,14 @@ export default function RecordDetail({ record, navigation, onChanged }: Props) {
                 value={retranscribeEngine}
                 onChange={setRetranscribeEngine}
                 options={[
-                  { value: "embedded", label: "内嵌引擎", hint: "默认，零依赖" },
+                  { value: "auto", label: "自动", hint: "中文用 SenseVoice，其他语言用 Whisper" },
+                  {
+                    value: "sensevoice",
+                    label: engineStatus?.sensevoiceAvailable ? "SenseVoice" : "SenseVoice（未安装）",
+                    disabled: !engineStatus?.sensevoiceAvailable,
+                    hint: engineStatus?.sensevoiceAvailable ? "中文更快，带逐字时间戳；术语变体会在转写后自动校对" : "尚未安装 SenseVoice 模型",
+                  },
+                  { value: "embedded", label: "Whisper", hint: "多语言、热词与兼容回退" },
                   {
                     value: "whisperx",
                     label: engineStatus?.whisperxAvailable ? "whisperX" : "whisperX（未安装）",
@@ -1226,24 +1389,20 @@ function parseAnalysis(content: string): AnalysisContent | null {
 }
 
 function statusText(record: RecordBrief) {
-  if (record.status === "analyzing") return "本地分析中";
-  if (record.sourceType === "document" && (record.status === "transcribing" || record.status === "preparing")) return "正在处理文档";
-  if (record.status === "transcribing" || record.status === "preparing") return "本地转写中";
-  if (record.status === "failed") return record.sourceType === "document" ? "文档处理失败" : "转写失败";
-  if (record.lastAnalysisError && !record.hasAnalysis) return "分析失败";
-  if (record.analysisStatus === "stale") return "分析需要更新";
-  if (record.analysisStatus === "incomplete") return "分析不完整";
-  if (record.analysisStatus === "completed" && record.analysisHasQualityWarning) return "已完成 · 有质量提醒";
-  if (!record.hasAnalysis) return "待分析";
-  if (!record.projectId) return "待归档";
-  return "已完成";
+  if (isDocumentStatus(record)) {
+    if (record.status === "analyzing") return "本地分析中";
+    if (record.status === "transcribing" || record.status === "preparing") return "正在处理文档";
+    if (record.status === "failed") return "文档处理失败";
+  }
+  return recordStatusLabel(record);
+}
+
+function isDocumentStatus(record: RecordBrief) {
+  return record.sourceType === "document" || record.sourceType === "chat";
 }
 
 function statusTone(record: RecordBrief) {
-  if (record.status === "failed") return "error";
-  if (isProcessing(record.status)) return "progress";
-  if (record.analysisStatus === "completed" && record.analysisHasQualityWarning) return "attention";
-  return "done";
+  return recordStatusTone(record);
 }
 
 function processingStageText(stage: string | null, documentMode = false) {

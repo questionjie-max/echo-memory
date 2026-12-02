@@ -12,7 +12,7 @@ const RECORD_SELECT: &str = "SELECT records.id, records.title, records.project_i
     records.audio_hash, records.audio_duration_ms, records.imported_at, records.processing_status, \
     EXISTS(SELECT 1 FROM transcript_versions WHERE transcript_versions.record_id = records.id AND transcript_versions.status = 'completed'), \
     (SELECT status FROM analyses WHERE analyses.record_id = records.id ORDER BY created_at DESC LIMIT 1), \
-    (SELECT last_error FROM processing_jobs WHERE processing_jobs.record_id = records.id AND job_type = 'analyze' AND status = 'failed' ORDER BY updated_at DESC LIMIT 1), \
+    (SELECT last_error FROM processing_jobs WHERE processing_jobs.record_id = records.id AND job_type = 'analyze' ORDER BY updated_at DESC LIMIT 1), \
     records.analysis_template_id, \
     (SELECT stage FROM processing_jobs WHERE processing_jobs.record_id = records.id ORDER BY updated_at DESC LIMIT 1), \
     COALESCE((SELECT progress_current FROM processing_jobs WHERE processing_jobs.record_id = records.id ORDER BY updated_at DESC LIMIT 1), 0), \
@@ -23,7 +23,13 @@ const RECORD_SELECT: &str = "SELECT records.id, records.title, records.project_i
         FROM analyses WHERE analyses.record_id = records.id \
         ORDER BY created_at DESC LIMIT 1 \
     ), 0), \
-    records.import_confirmed_at \
+    records.import_confirmed_at, \
+    (SELECT status FROM processing_jobs WHERE processing_jobs.record_id = records.id AND job_type = 'transcribe' ORDER BY updated_at DESC LIMIT 1), \
+    (SELECT last_error FROM processing_jobs WHERE processing_jobs.record_id = records.id AND job_type = 'transcribe' ORDER BY updated_at DESC LIMIT 1), \
+    (SELECT status FROM processing_jobs WHERE processing_jobs.record_id = records.id AND job_type = 'analyze' ORDER BY updated_at DESC LIMIT 1), \
+    (SELECT id FROM processing_jobs WHERE processing_jobs.record_id = records.id AND status IN ('queued', 'preparing', 'transcribing', 'analyzing', 'waiting_retry', 'paused', 'cancelling') ORDER BY updated_at DESC LIMIT 1), \
+    (SELECT job_type FROM processing_jobs WHERE processing_jobs.record_id = records.id AND status IN ('queued', 'preparing', 'transcribing', 'analyzing', 'waiting_retry', 'paused', 'cancelling') ORDER BY updated_at DESC LIMIT 1), \
+    (SELECT outcome FROM transcription_runs WHERE transcription_runs.record_id = records.id ORDER BY updated_at DESC LIMIT 1) \
     FROM records LEFT JOIN projects ON projects.id = records.project_id";
 
 impl LibraryRepository {
@@ -64,6 +70,12 @@ impl LibraryRepository {
             progress_total: 0,
             archived_at: None,
             import_confirmed_at: None,
+            latest_transcription_status: None,
+            last_transcription_error: None,
+            latest_analysis_job_status: None,
+            latest_transcription_outcome: None,
+            active_job_id: None,
+            active_job_type: None,
         };
         self.connect()?.execute(
             "INSERT INTO records \
@@ -151,6 +163,12 @@ impl LibraryRepository {
             progress_total: 0,
             archived_at: None,
             import_confirmed_at: None,
+            latest_transcription_status: None,
+            last_transcription_error: None,
+            latest_analysis_job_status: None,
+            latest_transcription_outcome: None,
+            active_job_id: None,
+            active_job_type: None,
         };
         let job = ProcessingJob {
             id: Uuid::new_v4().to_string(),
@@ -664,6 +682,12 @@ impl LibraryRepository {
             source_type: row.get(15)?,
             archived_at: row.get(16)?,
             import_confirmed_at: row.get(18)?,
+            latest_transcription_status: row.get(19)?,
+            last_transcription_error: row.get(20)?,
+            latest_analysis_job_status: row.get(21)?,
+            active_job_id: row.get(22)?,
+            active_job_type: row.get(23)?,
+            latest_transcription_outcome: row.get(24)?,
         })
     }
 
@@ -735,6 +759,49 @@ mod tests {
         title.bytes().fold(0xcbf29ce484222325_u64, |acc, byte| {
             (acc ^ byte as u64).wrapping_mul(0x100000001b3)
         })
+    }
+
+    #[test]
+    fn transcription_and_analysis_failures_are_exposed_separately() {
+        let (repository, root) = temp_repository();
+        let record = seeded_record(&repository, &root, "状态分离");
+        let transcription = repository.create_job(&record.id, "transcribe").unwrap();
+        repository
+            .update_job_status(&transcription.id, "failed", Some("模型加载失败"))
+            .unwrap();
+        repository
+            .save_transcript(
+                &record.id,
+                "whisper.cpp",
+                "small",
+                &[crate::types::TranscriptSegmentInput {
+                    start_ms: 0,
+                    end_ms: 1_000,
+                    speaker_label: None,
+                    original_text: "已经完成的逐字稿".into(),
+                }],
+            )
+            .unwrap();
+        let analysis = repository.create_job(&record.id, "analyze").unwrap();
+        repository
+            .update_job_status(&analysis.id, "failed", Some("分析 JSON 无效"))
+            .unwrap();
+        repository.update_record_status(&record.id, "failed").unwrap();
+
+        let loaded = repository.get_record(&record.id).unwrap();
+        assert!(loaded.has_transcript);
+        assert_eq!(loaded.latest_transcription_status.as_deref(), Some("failed"));
+        assert_eq!(loaded.last_transcription_error.as_deref(), Some("模型加载失败"));
+        assert_eq!(loaded.latest_analysis_job_status.as_deref(), Some("failed"));
+        assert_eq!(loaded.last_analysis_error.as_deref(), Some("分析 JSON 无效"));
+
+        repository
+            .update_job_status(&analysis.id, "completed", None)
+            .unwrap();
+        let retried = repository.get_record(&record.id).unwrap();
+        assert_eq!(retried.latest_analysis_job_status.as_deref(), Some("completed"));
+        assert_eq!(retried.last_analysis_error, None);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

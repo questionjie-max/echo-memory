@@ -20,6 +20,10 @@ export type RecordStatus =
   | "preparing"
   | "transcribing"
   | "analyzing"
+  | "waiting_retry"
+  | "paused"
+  | "cancelling"
+  | "cancelled"
   | "completed"
   | "failed";
 
@@ -213,6 +217,16 @@ export interface RecordBrief {
   archivedAt: string | null;
   /** 块4 导入确认门：document/chat 的确认时间；null=未确认（对 MCP 不可见）。录音类无此语义（null 但不显示未确认）。 */
   importConfirmedAt: string | null;
+  /** 最近一次转写任务状态；与 records.processing_status 的分析阶段分开。 */
+  latestTranscriptionStatus?: string | null;
+  /** 最近一次转写任务错误；重新转写失败时不会被旧逐字稿掩盖。 */
+  lastTranscriptionError?: string | null;
+  /** 最近一次分析任务状态，用于区分“分析失败”和“转写失败”。 */
+  latestAnalysisJobStatus?: string | null;
+  latestTranscriptionOutcome?: string | null;
+  /** 当前活跃任务（转写或分析），供轻量状态轮询使用。 */
+  activeJobId?: string | null;
+  activeJobType?: "transcribe" | "analyze" | null;
 }
 
 export interface TranscriptSegment {
@@ -226,6 +240,13 @@ export interface TranscriptSegment {
   normalizedText: string | null;
   normalizationVersion: string | null;
   editedText: string | null;
+}
+
+export interface TranscriptionPreview {
+  segments: Pick<TranscriptSegment, "startMs" | "endMs" | "originalText">[];
+  completedChunks: number;
+  totalChunks: number;
+  outcome: string | null;
 }
 
 export interface TranscriptBlock {
@@ -336,11 +357,19 @@ export interface AnalysisTemplate {
   updatedAt: string;
 }
 
+export type MinutesMode = "follow" | "local" | "external";
+
 export interface KnowledgeSettings {
   transcriptionLanguage: string;
   whisperModelPath: string;
   analysisModel: string;
   embeddingModel: string;
+  /** 纪要来源：跟随分析 / 本机指定模型 / 第三方指定模型。 */
+  minutesMode: MinutesMode;
+  /** 本机纪要模型；空表示跟随分析。 */
+  minutesModel: string;
+  /** 第三方纪要模型；空表示跟随分析；账号复用分析槽位。 */
+  minutesExternalModel: string;
 }
 
 export interface LocalModelInfo { name: string; size: number; }
@@ -1092,9 +1121,13 @@ export interface SpeakerSummary {
   segmentCount: number;
 }
 
+export type TranscriptionEngineId = "auto" | "sensevoice" | "embedded" | "whisperx";
+
 export interface TranscriptionEngineStatus {
-  engine: "embedded" | "whisperx" | string;
+  engine: "embedded" | "whisperx" | "sensevoice" | "auto" | string;
   whisperxAvailable: boolean;
   whisperxPath: string | null;
   hfTokenSet: boolean;
+  sensevoiceAvailable: boolean;
+  sensevoiceModelPath: string | null;
 }

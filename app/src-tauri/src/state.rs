@@ -85,6 +85,12 @@ pub fn heavy_job_limiter() -> &'static JobLimiter {
     })
 }
 
+/// 本机 ASR 解码串行：全量转写与实时预览共用，避免 Metal/CPU 争抢和内存峰值。
+pub fn asr_job_limiter() -> &'static JobLimiter {
+    static ASR_JOB_LIMITER: OnceLock<JobLimiter> = OnceLock::new();
+    ASR_JOB_LIMITER.get_or_init(|| JobLimiter::new(1))
+}
+
 /// 导出票据：前端「打开保存对话框」与「真正写文件」之间的一次性凭证。
 ///
 /// 存在的原因：导出命令的目标路径是前端直传的字符串。没有这道闸，
@@ -295,6 +301,22 @@ impl AppState {
             active_knowledge_indexes: Arc::new(Mutex::new(HashSet::new())),
             memory_update_revision: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    pub fn register_transcription_control(
+        &self,
+        job_id: &str,
+        control: std::sync::Arc<crate::asr::control::TranscriptionControl>,
+    ) {
+        crate::asr::control::register_control(job_id, control);
+    }
+
+    pub fn unregister_transcription_control(&self, job_id: &str) {
+        crate::asr::control::unregister_control(job_id);
+    }
+
+    pub fn request_transcription_stop(&self, job_id: &str) {
+        crate::asr::control::request_stop(job_id);
     }
 
     pub fn cancel_generation(&self, generation_id: &str) -> Option<MemoryGenerationJob> {

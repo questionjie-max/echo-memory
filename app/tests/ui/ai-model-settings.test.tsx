@@ -101,16 +101,29 @@ describe("AI 模型：模型列表即选择器", () => {
     const transcription = card("转写");
     // 同一个模型只能出现一次，且用同一个可读名字。
     expect(within(transcription).getAllByText("large-v3-turbo（q5_0）").length).toBe(1);
-    expect(within(transcription).queryByText("下载", { selector: "button" })).toBeNull();
-    expect(within(transcription).queryByText("继续下载", { selector: "button" })).toBeNull();
+    // 已装好就不该再出现这个模型的下载/继续下载入口（SenseVoice 的下载按钮是另一行）。
+    expect(
+      within(transcription).queryByRole("button", {
+        name: /下载 large-v3-turbo（q5_0）/,
+      }),
+    ).toBeNull();
+    expect(
+      within(transcription).queryByRole("button", {
+        name: /继续下载 large-v3-turbo（q5_0）/,
+      }),
+    ).toBeNull();
   });
 
   it("还没下载推荐模型时给出下载入口和真实体积", async () => {
     await renderPanel();
     const transcription = card("转写");
     expect(within(transcription).getByText("large-v3-turbo（q5_0）")).toBeTruthy();
-    expect(within(transcription).getByText(/547MB/)).toBeTruthy();
-    expect(within(transcription).getByText("下载", { selector: "button" })).toBeTruthy();
+    expect(within(transcription).getAllByText(/547MB/).length).toBeGreaterThan(0);
+    expect(
+      within(transcription).getByRole("button", {
+        name: "下载 large-v3-turbo（q5_0）",
+      }),
+    ).toBeTruthy();
     // 体积和校验值来自后端，界面上不该再出现硬编码的哈希。
     expect(screen.queryByText(/SHA-256/)).toBeNull();
   });
@@ -123,6 +136,43 @@ describe("AI 模型：模型列表即选择器", () => {
     const transcription = card("转写");
     expect(within(transcription).getByText("继续下载", { selector: "button" })).toBeTruthy();
     expect(within(transcription).getByText(/已下载 100MB/)).toBeTruthy();
+  });
+
+  it("分析：点已下载未启用的模型行即切换当前模型", async () => {
+    vi.mocked(tauri.getLocalAiStatus).mockResolvedValue(
+      localAiStatusFixture({
+        ollamaModels: [
+          { name: "qwen2.5:7b", size: 4_683_073_536 },
+          { name: "qwen3.5:4b", size: 2_500_000_000 },
+        ],
+      }),
+    );
+    await renderPanel();
+
+    fireEvent.click(within(card("分析")).getByText("qwen3.5:4b"));
+    await waitFor(() =>
+      expect(tauri.updateKnowledgeSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ analysisModel: "qwen3.5:4b" }),
+      ),
+    );
+  });
+
+  it("一个模型下载中时，其他下载按钮禁用", async () => {
+    await renderPanel();
+    fireEvent.click(
+      within(card("转写")).getByRole("button", {
+        name: "下载 large-v3-turbo（q5_0）",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        (
+          within(card("转写")).getByRole("button", {
+            name: "下载 SenseVoice-Small（int8）",
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(true),
+    );
   });
 
   it("本地模型不需要凭据，界面上明说这一点", async () => {
@@ -180,6 +230,9 @@ describe("AI 模型：模型列表即选择器", () => {
           whisperModelPath: "",
           analysisModel: "llama3.2:3b",
           embeddingModel: "my-custom-vectors",
+          minutesMode: "follow",
+          minutesModel: "",
+          minutesExternalModel: "",
         },
       }),
     );
@@ -194,7 +247,7 @@ describe("AI 模型：模型列表即选择器", () => {
 describe("AI 模型：下载状态长在模型行上", () => {
   it("收到进度事件时显示百分比和字节数，并可取消", async () => {
     await renderPanel();
-    fireEvent.click(within(card("转写")).getByText("下载", { selector: "button" }));
+    fireEvent.click(within(card("转写")).getByRole("button", { name: "下载 large-v3-turbo（q5_0）" }));
     await waitFor(() => expect(tauri.downloadWhisperModel).toHaveBeenCalledWith("large-v3-turbo-q5_0"));
 
     emit("whisper-model-download-progress", downloadProgressFixture({ completed: 104_857_600, total: 574_041_195 }));
@@ -208,7 +261,7 @@ describe("AI 模型：下载状态长在模型行上", () => {
 
   it("下载完成后重新拉状态，让新模型立刻出现在列表里", async () => {
     await renderPanel();
-    fireEvent.click(within(card("转写")).getByText("下载", { selector: "button" }));
+    fireEvent.click(within(card("转写")).getByRole("button", { name: "下载 large-v3-turbo（q5_0）" }));
     const before = vi.mocked(tauri.getLocalAiStatus).mock.calls.length;
 
     emit("whisper-model-download-progress", downloadProgressFixture({ status: "completed" }));
@@ -229,7 +282,7 @@ describe("AI 模型：下载状态长在模型行上", () => {
       error: null,
     });
 
-    expect(await screen.findByText("正在准备")).toBeTruthy();
+    expect((await screen.findAllByText("正在准备")).length).toBeGreaterThan(0);
     expect(screen.queryByText("pulling manifest")).toBeNull();
   });
 });
@@ -714,7 +767,7 @@ describe("AI 模型：转写与分析是两张独立配置卡", () => {
 describe("AI 模型：转写引擎", () => {
   it("没装 whisperX 时给出安装方法，而不是把用户切到一个跑不了的引擎", async () => {
     await renderPanel();
-    fireEvent.click(within(card("转写")).getByText(/whisperX/));
+    fireEvent.click(within(card("转写")).getByRole("button", { name: "查看安装方法" }));
 
     // v1.4 包3：安装引导用人话（复制命令到终端 + 装不上也不影响默认转写），不再裸抛 pip
     expect(await screen.findByText(/复制到「终端」App 里运行/)).toBeTruthy();
@@ -732,7 +785,7 @@ describe("AI 模型：转写引擎", () => {
 
   it("重新检测会刷新转写引擎状态", async () => {
     await renderPanel();
-    fireEvent.click(within(card("转写")).getByText(/whisperX/));
+    fireEvent.click(within(card("转写")).getByRole("button", { name: "查看安装方法" }));
     await screen.findByText("1. 安装并检测 WhisperX");
     const before = vi.mocked(tauri.getTranscriptionEngineStatus).mock.calls.length;
 
@@ -750,7 +803,7 @@ describe("AI 模型：转写引擎", () => {
       .mockResolvedValueOnce(engineStatusFixture())
       .mockResolvedValue(engineStatusFixture({ hfTokenSet: true }));
     await renderPanel();
-    fireEvent.click(within(card("转写")).getByText(/whisperX/));
+    fireEvent.click(within(card("转写")).getByRole("button", { name: "查看安装方法" }));
     const tokenLabel = await screen.findByText("HuggingFace Token");
     const tokenInput = tokenLabel.closest("label")?.querySelector("input");
     expect(tokenInput).toBeTruthy();
@@ -770,7 +823,33 @@ describe("AI 模型：转写引擎", () => {
     expect(await within(tokenStep).findByText("已完成")).toBeTruthy();
   });
 
+  it("SenseVoice 已下载未启用时，点行即启用", async () => {
+    vi.mocked(tauri.getTranscriptionEngineStatus).mockResolvedValue(
+      engineStatusFixture({
+        engine: "embedded",
+        sensevoiceAvailable: true,
+        sensevoiceModelPath: "/models/sensevoice",
+      }),
+    );
+    await renderPanel();
+    fireEvent.click(
+      within(card("转写")).getByRole("button", { name: /SenseVoice-Small/ }),
+    );
+    await waitFor(() =>
+      expect(tauri.setTranscriptionEngine).toHaveBeenCalledWith("sensevoice"),
+    );
+  });
+
   it("已装 whisperX 时切换立刻生效，且不显示「没找到」的警告", async () => {
+    vi.mocked(tauri.getLocalAiStatus).mockResolvedValue(
+      localAiStatusFixture({
+        whisperAvailable: true,
+        whisperModelPath: "/models/ggml-small.bin",
+        whisperModels: [
+          { id: "ggml-small", path: "/models/ggml-small.bin", size: 487_601_967 },
+        ],
+      }),
+    );
     vi.mocked(tauri.getTranscriptionEngineStatus).mockResolvedValue(
       engineStatusFixture({ engine: "whisperx", whisperxAvailable: true, whisperxPath: "/usr/local/bin/whisperx" }),
     );
@@ -779,7 +858,7 @@ describe("AI 模型：转写引擎", () => {
     expect(screen.queryByText(/未检测到 whisperx/)).toBeNull();
     expect(screen.getByText(/已检测到 whisperx/)).toBeTruthy();
 
-    fireEvent.click(within(card("转写")).getByText("内嵌引擎"));
+    fireEvent.click(within(card("转写")).getByText("ggml-small"));
     await waitFor(() => expect(tauri.setTranscriptionEngine).toHaveBeenCalledWith("embedded"));
   });
 
@@ -788,10 +867,11 @@ describe("AI 模型：转写引擎", () => {
       engineStatusFixture({ whisperxAvailable: true, whisperxPath: "/usr/local/bin/whisperx" }),
     );
     await renderPanel();
-    // 块6：开关文案带「实验」标注（默认关 + 显性实验身份）。
-    // 引导区的实验标题在「未安装」用例里断言（已安装时引导不展开）。
-    expect(within(card("转写")).getByText("whisperX（实验）")).toBeTruthy();
-    fireEvent.click(within(card("转写")).getByText("whisperX（实验）"));
+    // 实验身份在行内 badge 上；未安装时同一行给安装入口。
+    expect(within(card("转写")).getByText("实验")).toBeTruthy();
+    fireEvent.click(
+      within(card("转写")).getByRole("button", { name: /whisperX/ }),
+    );
 
     await waitFor(() => expect(tauri.setTranscriptionEngine).toHaveBeenCalledWith("whisperx"));
   });

@@ -55,6 +55,8 @@ import type {
   AppInfo,
   SpeakerSummary,
   TranscriptionEngineStatus,
+  TranscriptionEngineId,
+  TranscriptionPreview,
   MicrophonePermission,
   RecordingState,
   StoppedRecording,
@@ -151,6 +153,15 @@ export function exportRecordPackages(
 
 export function getRecord(id: string): Promise<RecordBrief> {
   return invoke<RecordBrief>("get_record", { id });
+}
+
+/** 轻量状态轮询：不探测 Ollama、模型或加载逐字稿。 */
+export function getRecordProcessingStatus(id: string): Promise<RecordBrief> {
+  return invoke<RecordBrief>("get_record_processing_status", { id });
+}
+
+export function getTranscriptionPreview(recordId: string): Promise<TranscriptionPreview> {
+  return invoke<TranscriptionPreview>("get_transcription_preview", { recordId });
 }
 
 export function searchRecords(query: string, projectId?: string | null, unfiledOnly = false): Promise<SearchResult[]> {
@@ -251,6 +262,10 @@ export function pullOllamaModel(model: string): Promise<void> {
 
 export function downloadWhisperModel(modelId: string): Promise<void> {
   return invoke<void>("download_whisper_model", { modelId });
+}
+
+export function downloadSenseVoiceModel(modelId = "sensevoice-small-int8"): Promise<void> {
+  return invoke<void>("download_sensevoice_model", { modelId });
 }
 
 /** 取消正在进行的模型下载（Whisper 与 Ollama 通用）。已下好的部分会保留，可以接着下。 */
@@ -463,7 +478,19 @@ export function transcribeRecord(recordId: string): Promise<void> {
   return invoke<void>("transcribe_record", { recordId });
 }
 
-export function retranscribeRecord(recordId: string, language: string, modelPath: string | null, qualityPreset = "enhanced", engine?: "embedded" | "whisperx" | null): Promise<void> {
+export function pauseTranscription(recordId: string): Promise<void> {
+  return invoke<void>("pause_transcription", { recordId });
+}
+
+export function cancelTranscription(recordId: string): Promise<void> {
+  return invoke<void>("cancel_transcription", { recordId });
+}
+
+export function resumeTranscription(recordId: string): Promise<void> {
+  return invoke<void>("resume_transcription", { recordId });
+}
+
+export function retranscribeRecord(recordId: string, language: string, modelPath: string | null, qualityPreset = "enhanced", engine?: TranscriptionEngineId | null): Promise<void> {
   return invoke<void>("retranscribe_record", { recordId, language, modelPath, qualityPreset, engine: engine ?? null });
 }
 
@@ -830,7 +857,7 @@ export function getTranscriptionEngineStatus(): Promise<TranscriptionEngineStatu
   return invoke<TranscriptionEngineStatus>("get_transcription_engine_status");
 }
 
-export function setTranscriptionEngine(engine: "embedded" | "whisperx"): Promise<void> {
+export function setTranscriptionEngine(engine: TranscriptionEngineId): Promise<void> {
   return invoke<void>("set_transcription_engine", { engine });
 }
 

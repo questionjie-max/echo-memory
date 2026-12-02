@@ -50,6 +50,9 @@ impl LibraryRepository {
             whisper_model_path: self.setting("whisper_model_path", "")?,
             analysis_model: self.setting("analysis_model", "qwen2.5:7b")?,
             embedding_model: self.setting("embedding_model", "qwen3-embedding:0.6b")?,
+            minutes_mode: self.setting("minutes_mode", "follow")?,
+            minutes_model: self.setting("minutes_model", "")?,
+            minutes_external_model: self.setting("minutes_external_model", "")?,
         })
     }
 
@@ -69,6 +72,17 @@ impl LibraryRepository {
                 return Err(AppError::Invalid(format!("{label}无效")));
             }
         }
+        if !matches!(settings.minutes_mode.as_str(), "follow" | "local" | "external") {
+            return Err(AppError::Invalid("纪要来源无效".to_owned()));
+        }
+        for (label, value) in [
+            ("纪要本机模型", settings.minutes_model.trim()),
+            ("纪要第三方模型", settings.minutes_external_model.trim()),
+        ] {
+            if value.len() > 120 {
+                return Err(AppError::Invalid(format!("{label}无效")));
+            }
+        }
         let model_path = settings.whisper_model_path.trim();
         if !model_path.is_empty() && !Path::new(model_path).is_file() {
             return Err(AppError::Invalid(
@@ -83,6 +97,9 @@ impl LibraryRepository {
             ("whisper_model_path", model_path),
             ("analysis_model", settings.analysis_model.trim()),
             ("embedding_model", settings.embedding_model.trim()),
+            ("minutes_mode", settings.minutes_mode.trim()),
+            ("minutes_model", settings.minutes_model.trim()),
+            ("minutes_external_model", settings.minutes_external_model.trim()),
         ] {
             transaction.execute(
                 "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
@@ -665,6 +682,29 @@ mod tests {
             LibraryRepository::new(root.join("library.db")).unwrap(),
             root,
         )
+    }
+
+    #[test]
+    fn minutes_settings_default_to_follow_and_roundtrip() {
+        let (repository, root) = temp_repository();
+        let settings = repository.knowledge_settings().unwrap();
+        assert_eq!(settings.minutes_mode, "follow");
+        assert!(settings.minutes_model.is_empty());
+        assert!(settings.minutes_external_model.is_empty());
+
+        let mut next = settings.clone();
+        next.minutes_mode = "local".to_owned();
+        next.minutes_model = "qwen3.5:4b".to_owned();
+        next.minutes_external_model = "gpt-4o-mini".to_owned();
+        let saved = repository.update_knowledge_settings(&next).unwrap();
+        assert_eq!(saved.minutes_mode, "local");
+        assert_eq!(saved.minutes_model, "qwen3.5:4b");
+        assert_eq!(saved.minutes_external_model, "gpt-4o-mini");
+
+        let mut invalid = saved;
+        invalid.minutes_mode = "sometimes".to_owned();
+        assert!(repository.update_knowledge_settings(&invalid).is_err());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
